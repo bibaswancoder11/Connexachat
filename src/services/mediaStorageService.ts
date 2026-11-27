@@ -7,6 +7,15 @@ import {
   serverTimestamp
 } from 'firebase/firestore';
 import { auth, db } from '../firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  FirestoreQuotaExceededError,
+  ensureFirestoreWriteAllowed,
+  isFirestoreWriteQuotaExhausted,
+  isQuotaExceededError,
+  markFirestoreWriteQuotaExhausted,
+  resolveExpressApiBaseUrl
+} from '../utils/firestoreQuotaGuard';
 
 /**
  * Maximum allowed video size: 55 MB (57,671,680 bytes)
@@ -85,6 +94,11 @@ export function isChunkedMediaUrl(url?: string | null): boolean {
   return Boolean(url && url.startsWith(CHUNKED_MEDIA_PREFIX));
 }
 
+export function isServerMediaUrl(url?: string | null): boolean {
+  if (!url) return false;
+  return url.startsWith('/api/media/') || url.includes('/api/media/');
+}
+
 export function extractMediaIdFromUrl(url: string): string {
   return url.slice(CHUNKED_MEDIA_PREFIX.length).trim();
 }
@@ -128,13 +142,59 @@ export interface PreparedMediaSource {
   chunks?: Uint8Array[];
   /** Native Android temp file ID in getCacheDir()/connexa_shared_cache — streamed chunk-by-chunk directly over JNI */
   nativeFileId?: string;
+  /** Optional local ObjectURL for 0ms instant sender preview while uploading */
+  localPreviewUrl?: string;
+}
+
+export interface UploadProgressStats {
+  percent: number;
+  bytesUploaded: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+}
+
+interface SpeculativeUploadSession {
+  promise: Promise<string>;
+  abortController: AbortController;
+  stats: UploadProgressStats;
+  listeners: Set<(percent: number, stats: UploadProgressStats) => void>;
+  status: 'uploading' | 'done' | 'error' | 'aborted';
+  resolvedUrl?: string;
+}
+
+const speculativeUploads = new WeakMap<PreparedMediaSource, SpeculativeUploadSession>();
+
+export function getSpeculativeUploadStats(source?: PreparedMediaSource | null): UploadProgressStats | null {
+  if (!source) return null;
+  const session = speculativeUploads.get(source);
+  if (!session || session.status === 'error' || session.status === 'aborted') return null;
+  return session.stats;
+}
+
+export function subscribeSpeculativeUpload(
+  source: PreparedMediaSource,
+  listener: (percent: number, stats: UploadProgressStats) => void
+): () => void {
+  const session = speculativeUploads.get(source);
+  if (!session) return () => {};
+  session.listeners.add(listener);
+  listener(session.stats.percent, session.stats);
+  return () => {
+    session.listeners.delete(listener);
+  };
 }
 
 /**
- * Releases any native temporary file or in-memory buffers held by a PreparedMediaSource
+ * Releases any native temporary file, aborts any cancelled speculative upload, and frees buffers
  */
 export function releasePreparedMediaSource(source?: PreparedMediaSource | null): void {
   if (!source) return;
+  const spec = speculativeUploads.get(source);
+  if (spec && spec.status === 'uploading') {
+    spec.status = 'aborted';
+    spec.abortController.abort();
+    speculativeUploads.delete(source);
+  }
   if (source.nativeFileId && typeof window !== 'undefined') {
     try {
       const bridge = (window as any).ConnexaAndroidShare;
@@ -386,10 +446,13 @@ export async function getCachedMediaEntry(
 }
 
 /**
- * Convert an ArrayBuffer or Uint8Array (up to ~540 KB) to Base64 without call stack overflow or huge intermediate strings
+ * Convert an ArrayBuffer or Uint8Array (up to ~540 KB) to Base64 using native C++ SIMD toBase64() when available
  */
 export function arrayBufferToBase64(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (typeof (bytes as any).toBase64 === 'function') {
+    return (bytes as any).toBase64();
+  }
   const step = 0x8000; // 32 KB chunks for String.fromCharCode
   const parts: string[] = [];
   for (let i = 0; i < bytes.length; i += step) {
@@ -403,6 +466,12 @@ export function arrayBufferToBase64(buffer: ArrayBuffer | Uint8Array): string {
  * Convert a Base64 string chunk to a Uint8Array backed by a standard ArrayBuffer
  */
 export function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
+  if (typeof (Uint8Array as any).fromBase64 === 'function') {
+    const arr = (Uint8Array as any).fromBase64(base64) as Uint8Array;
+    if (arr.buffer instanceof ArrayBuffer) {
+      return arr as Uint8Array<ArrayBuffer>;
+    }
+  }
   const binary = atob(base64);
   const len = binary.length;
   const buffer = new ArrayBuffer(len);
@@ -675,20 +744,428 @@ export interface UploadLargeMediaOptions {
   mimeType?: string;
   filename?: string;
   uploaderId: string;
-  onProgress?: (percent: number) => void;
+  signal?: AbortSignal;
+  onProgress?: (percent: number, stats?: UploadProgressStats) => void;
+}
+
+function getFirestoreRestConfig() {
+  const projectId = firebaseConfig.projectId;
+  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const apiKey = firebaseConfig.apiKey;
+  return { projectId, databaseId, apiKey };
+}
+
+function uploadBinaryBlobViaXhr(params: {
+  url: string;
+  body: Blob | Uint8Array;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  onBytesProgress?: (loaded: number, total: number) => void;
+}): Promise<{ url?: string }> {
+  const { url, body, headers = {}, signal, onBytesProgress } = params;
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload aborted', 'AbortError'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url, true);
+    xhr.timeout = 180000; // 3 min ceiling for 55MB over slow mobile data
+
+    Object.entries(headers).forEach(([k, v]) => {
+      xhr.setRequestHeader(k, v);
+    });
+
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore
+      }
+      reject(new DOMException('Upload aborted', 'AbortError'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    if (xhr.upload && onBytesProgress) {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onBytesProgress(ev.loaded, ev.total);
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}');
+          resolve(parsed);
+        } catch {
+          resolve({});
+        }
+      } else {
+        reject(new Error(`Media server upload HTTP ${xhr.status}: ${xhr.responseText?.slice(0, 180) || ''}`));
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('Network error during binary media stream upload'));
+    };
+
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new Error('Media stream upload timed out'));
+    };
+
+    xhr.send(body as XMLHttpRequestBodyInit);
+  });
+}
+
+function uploadBinaryChunkViaXhr(params: {
+  url: string;
+  chunk: Uint8Array;
+  signal?: AbortSignal;
+  onFraction?: (fraction: number) => void;
+}): Promise<void> {
+  const { url, chunk, signal, onFraction } = params;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload aborted', 'AbortError'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.timeout = 60000;
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore
+      }
+      reject(new DOMException('Upload aborted', 'AbortError'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    if (xhr.upload && onFraction) {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onFraction(Math.min(0.99, ev.loaded / ev.total));
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onFraction?.(1);
+        resolve();
+      } else {
+        reject(new Error(`Chunk binary upload HTTP ${xhr.status}`));
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('Network error during binary chunk upload'));
+    };
+
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new Error('Binary chunk upload timed out'));
+    };
+
+    xhr.send(new Blob([chunk as BlobPart], { type: 'application/octet-stream' }));
+  });
+}
+
+function commitChunksViaXhrRest(params: {
+  mediaId: string;
+  chunkPayloads: Array<{ index: number; docId: string; base64: string }>;
+  idToken: string | null;
+  signal?: AbortSignal;
+  onRawBytesProgress?: (fractionComplete: number) => void;
+}): Promise<void> {
+  const { mediaId, chunkPayloads, idToken, signal, onRawBytesProgress } = params;
+  const { projectId, databaseId, apiKey } = getFirestoreRestConfig();
+
+  if (!projectId || !apiKey || typeof XMLHttpRequest === 'undefined') {
+    return Promise.reject(new Error('REST XHR unavailable'));
+  }
+
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(databaseId)}/documents:commit?key=${encodeURIComponent(apiKey)}`;
+
+  const body = JSON.stringify({
+    writes: chunkPayloads.map((item) => ({
+      update: {
+        name: `projects/${projectId}/databases/${databaseId}/documents/mediaAssets/${mediaId}/chunks/${item.docId}`,
+        fields: {
+          index: { integerValue: String(item.index) },
+          data: { stringValue: item.base64 }
+        }
+      }
+    }))
+  });
+
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload aborted', 'AbortError'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.timeout = 45000;
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    if (idToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+    }
+
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore
+      }
+      reject(new DOMException('Upload aborted', 'AbortError'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    if (xhr.upload && onRawBytesProgress) {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onRawBytesProgress(Math.min(0.99, ev.loaded / ev.total));
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onRawBytesProgress?.(1);
+        resolve();
+      } else if (
+        xhr.status === 429 ||
+        (xhr.responseText && xhr.responseText.toLowerCase().includes('resource_exhausted'))
+      ) {
+        markFirestoreWriteQuotaExhausted();
+        reject(new FirestoreQuotaExceededError());
+      } else {
+        reject(new Error(`Firestore REST commit HTTP ${xhr.status}: ${xhr.responseText?.slice(0, 200) || ''}`));
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('Network error during parallel chunk commit'));
+    };
+
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new Error('Timeout during parallel chunk commit'));
+    };
+
+    xhr.send(body);
+  });
 }
 
 /**
- * Uploads videos or large files (up to 55 MB) into Firestore chunked media storage.
- * Supports streaming directly from Native Android Share cache (nativeFileId) or pre-read Uint8Array[] chunks
- * with zero NotReadableError failures on 49-55 MB videos.
+ * Starts uploading a PreparedMediaSource immediately in the background ONLY when the zero-Firestore-write
+ * binary media server (/api/media) is reachable. Never speculatively consumes Firestore write units!
+ */
+export function startSpeculativeMediaUpload(
+  source?: PreparedMediaSource | null,
+  uploaderId = 'anonymous'
+): Promise<string> | null {
+  if (!source || source.size <= INLINE_BINARY_THRESHOLD_BYTES) return null;
+
+  const existing = speculativeUploads.get(source);
+  if (existing && (existing.status === 'uploading' || existing.status === 'done')) {
+    return existing.promise;
+  }
+
+  const abortController = new AbortController();
+  const initialStats: UploadProgressStats = {
+    percent: 1,
+    bytesUploaded: 0,
+    totalBytes: source.size,
+    speedBytesPerSec: 0
+  };
+
+  const session: SpeculativeUploadSession = {
+    promise: Promise.resolve(''),
+    abortController,
+    stats: initialStats,
+    listeners: new Set(),
+    status: 'uploading'
+  };
+
+  const notify = (pct: number, stats?: UploadProgressStats) => {
+    const nextStats: UploadProgressStats = stats || {
+      percent: pct,
+      bytesUploaded: Math.round((pct / 100) * source.size),
+      totalBytes: source.size,
+      speedBytesPerSec: session.stats.speedBytesPerSec
+    };
+    session.stats = nextStats;
+    session.listeners.forEach((cb) => {
+      try {
+        cb(nextStats.percent, nextStats);
+      } catch {
+        // ignore
+      }
+    });
+  };
+
+  session.promise = (async () => {
+    const apiBase = await resolveExpressApiBaseUrl();
+    if (apiBase === null) {
+      // Never speculatively upload large videos into Firestore chunks before the user explicitly taps Send
+      session.status = 'aborted';
+      speculativeUploads.delete(source);
+      throw new Error('Speculative upload skipped without binary media server');
+    }
+
+    return executeUploadLargeMedia({
+      preparedSource: source,
+      mimeType: source.mimeType,
+      filename: source.filename,
+      uploaderId,
+      signal: abortController.signal,
+      onProgress: notify
+    });
+  })()
+    .then((url) => {
+      session.status = 'done';
+      session.resolvedUrl = url;
+      notify(100, {
+        percent: 100,
+        bytesUploaded: source.size,
+        totalBytes: source.size,
+        speedBytesPerSec: session.stats.speedBytesPerSec
+      });
+      return url;
+    })
+    .catch((err) => {
+      if (session.status !== 'aborted') {
+        session.status = 'error';
+      }
+      speculativeUploads.delete(source);
+      throw err;
+    });
+
+  // Prevent unhandled rejection noise if speculative upload skips/errors before user taps Send
+  session.promise.catch(() => {});
+  speculativeUploads.set(source, session);
+  return session.promise;
+}
+
+/**
+ * Uploads videos or large files (up to 55 MB):
+ * 1. Primary path: Direct raw binary stream to `/api/media/:mediaId` (0 Firestore write units, 0% Base64 overhead, HTTP 206 Range playback).
+ * 2. Fallback path (standalone offline/static builds): Guarded parallel HTTP/2 Firestore chunk commits with immediate 429 circuit-breaking.
  */
 export async function uploadLargeMedia(options: UploadLargeMediaOptions): Promise<string> {
-  const { uploaderId, onProgress } = options;
+  if (options.preparedSource) {
+    const spec = speculativeUploads.get(options.preparedSource);
+    if (spec && (spec.status === 'uploading' || spec.status === 'done')) {
+      if (spec.status === 'done' && spec.resolvedUrl) {
+        options.onProgress?.(100, spec.stats);
+        return spec.resolvedUrl;
+      }
 
-  if (options.dataUrl && isChunkedMediaUrl(options.dataUrl)) {
-    onProgress?.(100);
+      const unsub = options.onProgress
+        ? subscribeSpeculativeUpload(options.preparedSource, options.onProgress)
+        : () => {};
+
+      const onCallerAbort = () => {
+        spec.status = 'aborted';
+        spec.abortController.abort();
+      };
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onCallerAbort();
+          unsub();
+          throw new DOMException('Upload aborted', 'AbortError');
+        }
+        options.signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+
+      try {
+        return await spec.promise;
+      } catch (err: any) {
+        if (options.signal?.aborted || err?.name === 'AbortError') {
+          throw err;
+        }
+        if (isQuotaExceededError(err)) {
+          throw err;
+        }
+        // If speculative upload skipped or had a transient network blip before Send, run foreground upload below
+      } finally {
+        unsub();
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onCallerAbort);
+        }
+      }
+    }
+  }
+
+  return executeUploadLargeMedia(options);
+}
+
+async function executeUploadLargeMedia(options: UploadLargeMediaOptions): Promise<string> {
+  const { uploaderId, onProgress, signal } = options;
+
+  const emitProgress = (pct: number, bytesUploaded: number, totalBytes: number, speedBytesPerSec: number) => {
+    onProgress?.(pct, {
+      percent: pct,
+      bytesUploaded,
+      totalBytes,
+      speedBytesPerSec
+    });
+  };
+
+  if (options.dataUrl && (isChunkedMediaUrl(options.dataUrl) || isServerMediaUrl(options.dataUrl))) {
+    emitProgress(100, 0, 0, 0);
     return options.dataUrl;
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException('Upload aborted', 'AbortError');
   }
 
   const nativeBridge =
@@ -715,7 +1192,7 @@ export async function uploadLargeMedia(options: UploadLargeMediaOptions): Promis
       resolvedMime = resolvedMime || options.blob.type || '';
     } else if (options.dataUrl) {
       if (options.dataUrl.startsWith('data:') && options.dataUrl.length <= INLINE_DATA_URL_MAX_CHARS) {
-        onProgress?.(100);
+        emitProgress(100, options.dataUrl.length, options.dataUrl.length, 0);
         return options.dataUrl;
       }
       if (options.dataUrl.startsWith('blob:')) {
@@ -730,8 +1207,7 @@ export async function uploadLargeMedia(options: UploadLargeMediaOptions): Promis
         totalBytes = converted.size;
         resolvedMime = resolvedMime || converted.mimeType;
       } else {
-        // External https:// URL
-        onProgress?.(100);
+        emitProgress(100, 0, 0, 0);
         return options.dataUrl;
       }
     }
@@ -755,7 +1231,7 @@ export async function uploadLargeMedia(options: UploadLargeMediaOptions): Promis
       options.dataUrl && options.dataUrl.startsWith('data:') && options.dataUrl.length <= INLINE_DATA_URL_MAX_CHARS
         ? options.dataUrl
         : chunksToInlineDataUrl(preReadChunks, finalMime);
-    onProgress?.(100);
+    emitProgress(100, totalBytes, totalBytes, 0);
     return inlineUrl;
   }
 
@@ -771,38 +1247,212 @@ export async function uploadLargeMedia(options: UploadLargeMediaOptions): Promis
     : preReadChunks!.length;
 
   const mediaId = `media_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const uploadStartTime = performance.now();
+
+  emitProgress(2, 0, totalBytes, 0);
+
+  // ============================================================================
+  // PRIMARY PATH: Express Binary Stream Upload (/api/media/:mediaId)
+  // Consumes 0 Firestore Write Units, 0% Base64 overhead, supports HTTP 206 Range!
+  // ============================================================================
+  const apiBase = await resolveExpressApiBaseUrl();
+  if (apiBase !== null) {
+    try {
+      const buildResolvedMediaUrl = () => {
+        if (apiBase) {
+          return `${apiBase}/api/media/${mediaId}`;
+        }
+        if (
+          typeof window !== 'undefined' &&
+          window.location.origin.startsWith('http') &&
+          !window.location.origin.includes('localhost:3000')
+        ) {
+          return `${window.location.origin}/api/media/${mediaId}`;
+        }
+        return `/api/media/${mediaId}`;
+      };
+
+      if (canStreamNativeFile && nativeFileId) {
+        // Stream 528 KB raw binary chunks in parallel (6 workers) from Android JNI cache to /api/media/:mediaId/chunk
+        const chunkBytesDone = new Float64Array(totalChunks);
+        let nextChunkIdx = 0;
+        let lastEmit = 0;
+
+        const reportNativeProgress = (force = false) => {
+          const now = performance.now();
+          if (!force && now - lastEmit < 65) return;
+          lastEmit = now;
+          let sum = 0;
+          for (let i = 0; i < chunkBytesDone.length; i++) sum += chunkBytesDone[i];
+          const clamped = Math.min(totalBytes, Math.round(sum));
+          const elapsed = Math.max(0.15, (now - uploadStartTime) / 1000);
+          const pct = Math.min(98, Math.max(2, Math.round((clamped / totalBytes) * 96) + 2));
+          emitProgress(pct, clamped, totalBytes, Math.round(clamped / elapsed));
+        };
+
+        const nativeWorkers = Array.from({ length: Math.min(6, totalChunks) }, async () => {
+          while (nextChunkIdx < totalChunks) {
+            if (signal?.aborted) throw new DOMException('Upload aborted', 'AbortError');
+            const cIdx = nextChunkIdx++;
+            const byteStart = cIdx * CHUNK_RAW_BYTES;
+            const byteLen = Math.min(CHUNK_RAW_BYTES, totalBytes - byteStart);
+            const b64 = nativeBridge.getSharedFileChunkBase64(nativeFileId, byteStart, byteLen);
+            if (!b64 || typeof b64 !== 'string') {
+              throw new Error(`Unable to read shared file chunk ${cIdx + 1}/${totalChunks}.`);
+            }
+            const rawBytes = base64ToUint8Array(b64);
+            await uploadBinaryChunkViaXhr({
+              url: `${apiBase}/api/media/${mediaId}/chunk?index=${cIdx}`,
+              chunk: rawBytes,
+              signal,
+              onFraction: (frac) => {
+                chunkBytesDone[cIdx] = byteLen * frac;
+                reportNativeProgress(frac >= 1);
+              }
+            });
+          }
+        });
+
+        await Promise.all(nativeWorkers);
+
+        const completeResp = await fetch(`${apiBase}/api/media/${mediaId}/complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: safeFilename,
+            mimeType: finalMime,
+            uploaderId: (uploaderId || 'anonymous').slice(0, 128)
+          }),
+          signal
+        });
+        if (!completeResp.ok) {
+          throw new Error(`Finalize media HTTP ${completeResp.status}`);
+        }
+
+        if (options.preparedSource) {
+          releasePreparedMediaSource(options.preparedSource);
+        }
+      } else {
+        // Direct single-stream binary PUT (new Blob(preReadChunks) only holds lightweight pointers to existing Uint8Arrays!)
+        const binaryBody =
+          options.blob && options.blob.size === totalBytes
+            ? options.blob
+            : new Blob(preReadChunks! as BlobPart[], { type: finalMime });
+
+        let lastEmit = 0;
+        await uploadBinaryBlobViaXhr({
+          url: `${apiBase}/api/media/${mediaId}`,
+          body: binaryBody,
+          headers: {
+            'Content-Type': finalMime,
+            'X-Media-Filename': encodeURIComponent(safeFilename),
+            'X-Media-Mime': finalMime,
+            'X-Media-Size': String(totalBytes),
+            'X-Uploader-Id': (uploaderId || 'anonymous').slice(0, 128)
+          },
+          signal,
+          onBytesProgress: (loaded, total) => {
+            const now = performance.now();
+            if (loaded < total && now - lastEmit < 60) return;
+            lastEmit = now;
+            const elapsed = Math.max(0.1, (now - uploadStartTime) / 1000);
+            const speed = Math.round(loaded / elapsed);
+            const pct = Math.min(99, Math.max(2, Math.round((loaded / total) * 97) + 2));
+            emitProgress(pct, loaded, total, speed);
+          }
+        });
+      }
+
+      const totalSec = Math.max(0.1, (performance.now() - uploadStartTime) / 1000);
+      emitProgress(100, totalBytes, totalBytes, Math.round(totalBytes / totalSec));
+      return buildResolvedMediaUrl();
+    } catch (serverErr: any) {
+      if (signal?.aborted || serverErr?.name === 'AbortError') {
+        throw serverErr;
+      }
+      if (serverErr?.message?.includes('55MB')) {
+        throw serverErr;
+      }
+      console.warn('Binary media server upload failed, checking Firestore fallback:', serverErr);
+    }
+  }
+
+  // ============================================================================
+  // FALLBACK PATH: Guarded Firestore Chunked Upload (only when /api/media is unavailable)
+  // ============================================================================
+  await ensureFirestoreWriteAllowed();
+
   const assetPath = `mediaAssets/${mediaId}`;
   const assetRef = doc(db, 'mediaAssets', mediaId);
 
-  onProgress?.(2);
-
-  try {
-    await setDoc(assetRef, {
-      id: mediaId,
-      uploaderId: (uploaderId || 'anonymous').slice(0, 128),
+  if (options.preparedSource?.localPreviewUrl && !memoryObjectUrlCache.has(mediaId) && options.blob) {
+    memoryObjectUrlCache.set(mediaId, {
+      objectUrl: options.preparedSource.localPreviewUrl,
+      blob: options.blob,
       mimeType: finalMime,
-      filename: safeFilename,
-      size: totalBytes,
-      chunkSize: CHUNK_RAW_BYTES,
-      totalChunks,
-      status: 'uploading',
-      createdAt: serverTimestamp()
+      filename: safeFilename
     });
-  } catch (err) {
+  }
+
+  const idTokenPromise = auth.currentUser
+    ? auth.currentUser.getIdToken().catch(() => null)
+    : Promise.resolve(null);
+
+  const internalQuotaAbort = new AbortController();
+  const isStopped = () => Boolean(signal?.aborted || internalQuotaAbort.signal.aborted);
+
+  const manifestCreatePromise = setDoc(assetRef, {
+    id: mediaId,
+    uploaderId: (uploaderId || 'anonymous').slice(0, 128),
+    mimeType: finalMime,
+    filename: safeFilename,
+    size: totalBytes,
+    chunkSize: CHUNK_RAW_BYTES,
+    totalChunks,
+    status: 'uploading',
+    createdAt: serverTimestamp()
+  }).catch((err) => {
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExhausted();
+      internalQuotaAbort.abort();
+      throw new FirestoreQuotaExceededError();
+    }
     rethrowIfPermissionDenied(err, OperationType.CREATE, assetPath);
     throw err;
+  });
+
+  const BATCH_CHUNK_COUNT = 6;
+  const batchRanges: Array<{ batchIdx: number; start: number; end: number; rawBytes: number }> = [];
+  for (let i = 0, bIdx = 0; i < totalChunks; i += BATCH_CHUNK_COUNT, bIdx++) {
+    const end = Math.min(i + BATCH_CHUNK_COUNT, totalChunks);
+    const startByte = i * CHUNK_RAW_BYTES;
+    const endByte = Math.min(totalBytes, end * CHUNK_RAW_BYTES);
+    batchRanges.push({
+      batchIdx: bIdx,
+      start: i,
+      end,
+      rawBytes: Math.max(1, endByte - startByte)
+    });
   }
 
-  // Upload chunks in writeBatches of 4 chunks (~2.8 MB per batch, well below Firestore's 10 MiB cap)
-  // with 2 concurrent batch workers and automatic per-chunk fallback retry for cellular resilience.
-  const BATCH_CHUNK_COUNT = 4;
-  const batchRanges: Array<{ start: number; end: number }> = [];
-  for (let i = 0; i < totalChunks; i += BATCH_CHUNK_COUNT) {
-    batchRanges.push({ start: i, end: Math.min(i + BATCH_CHUNK_COUNT, totalChunks) });
-  }
+  const batchBytesCompleted = new Float64Array(batchRanges.length);
+  let lastReportTime = 0;
 
-  let uploadedChunks = 0;
-  let nextRangeIndex = 0;
+  const reportAggregateProgress = (force = false) => {
+    const now = performance.now();
+    if (!force && now - lastReportTime < 65) return;
+    lastReportTime = now;
+
+    let bytesDone = 0;
+    for (let i = 0; i < batchBytesCompleted.length; i++) {
+      bytesDone += batchBytesCompleted[i];
+    }
+    const clampedBytes = Math.min(totalBytes, Math.round(bytesDone));
+    const elapsedSec = Math.max(0.15, (now - uploadStartTime) / 1000);
+    const speed = Math.round(clampedBytes / elapsedSec);
+    const pct = Math.min(98, Math.max(2, Math.round((clampedBytes / totalBytes) * 96) + 2));
+    emitProgress(pct, clampedBytes, totalBytes, speed);
+  };
 
   const getChunkBase64At = (idx: number): string => {
     if (canStreamNativeFile && nativeFileId) {
@@ -821,14 +1471,58 @@ export async function uploadLargeMedia(options: UploadLargeMediaOptions): Promis
     return arrayBufferToBase64(chunkBytes);
   };
 
-  const uploadSingleRange = async (start: number, end: number) => {
+  const idToken = await idTokenPromise;
+  let nextRangeIndex = 0;
+
+  const uploadSingleRange = async (range: { batchIdx: number; start: number; end: number; rawBytes: number }) => {
+    if (isStopped()) {
+      if (isFirestoreWriteQuotaExhausted()) throw new FirestoreQuotaExceededError();
+      throw new DOMException('Upload aborted', 'AbortError');
+    }
+
     const chunkPayloads: Array<{ index: number; docId: string; base64: string }> = [];
-    for (let idx = start; idx < end; idx++) {
+    for (let idx = range.start; idx < range.end; idx++) {
       chunkPayloads.push({
         index: idx,
         docId: padChunkIndex(idx),
         base64: getChunkBase64At(idx)
       });
+    }
+
+    for (let restAttempt = 0; restAttempt < 2; restAttempt++) {
+      try {
+        await commitChunksViaXhrRest({
+          mediaId,
+          chunkPayloads,
+          idToken,
+          signal: signal || internalQuotaAbort.signal,
+          onRawBytesProgress: (fraction) => {
+            batchBytesCompleted[range.batchIdx] = range.rawBytes * fraction;
+            reportAggregateProgress(fraction >= 1);
+          }
+        });
+        batchBytesCompleted[range.batchIdx] = range.rawBytes;
+        reportAggregateProgress(true);
+        return;
+      } catch (restErr: any) {
+        if (isQuotaExceededError(restErr) || isFirestoreWriteQuotaExhausted()) {
+          markFirestoreWriteQuotaExhausted();
+          internalQuotaAbort.abort();
+          throw new FirestoreQuotaExceededError();
+        }
+        if (signal?.aborted || restErr?.name === 'AbortError') {
+          throw restErr;
+        }
+        if (restAttempt === 0) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+    }
+
+    // Never fall back to Firestore Web SDK writeBatch/setDoc if quota is exhausted!
+    if (isFirestoreWriteQuotaExhausted()) {
+      internalQuotaAbort.abort();
+      throw new FirestoreQuotaExceededError();
     }
 
     try {
@@ -841,73 +1535,119 @@ export async function uploadLargeMedia(options: UploadLargeMediaOptions): Promis
         });
       }
       await batch.commit();
-      uploadedChunks += chunkPayloads.length;
-      const pct = Math.min(98, Math.max(4, Math.round((uploadedChunks / totalChunks) * 96)));
-      onProgress?.(pct);
+      batchBytesCompleted[range.batchIdx] = range.rawBytes;
+      reportAggregateProgress(true);
     } catch (batchErr) {
-      rethrowIfPermissionDenied(batchErr, OperationType.WRITE, `${assetPath}/chunks`);
-      // Fallback: write each chunk individually with retry on transient network error
-      for (const item of chunkPayloads) {
-        const chunkPath = `${assetPath}/chunks/${item.docId}`;
-        const chunkRef = doc(db, 'mediaAssets', mediaId, 'chunks', item.docId);
-        let attempt = 0;
-        while (true) {
-          try {
-            await setDoc(chunkRef, {
-              index: item.index,
-              data: item.base64
-            });
-            uploadedChunks += 1;
-            const pct = Math.min(98, Math.max(4, Math.round((uploadedChunks / totalChunks) * 96)));
-            onProgress?.(pct);
-            break;
-          } catch (singleErr) {
-            rethrowIfPermissionDenied(singleErr, OperationType.WRITE, chunkPath);
-            attempt++;
-            if (attempt >= 3) throw singleErr;
-            await new Promise((r) => setTimeout(r, 400 * attempt));
-          }
-        }
+      if (isQuotaExceededError(batchErr)) {
+        markFirestoreWriteQuotaExhausted();
+        internalQuotaAbort.abort();
+        throw new FirestoreQuotaExceededError();
       }
+      rethrowIfPermissionDenied(batchErr, OperationType.WRITE, `${assetPath}/chunks`);
+      throw batchErr;
     }
   };
 
-  try {
-    const WORKER_CONCURRENCY = 2;
-    const workers = Array.from({ length: Math.min(WORKER_CONCURRENCY, batchRanges.length) }, async () => {
+  const WORKER_CONCURRENCY = 6;
+  const workers = Array.from(
+    { length: Math.min(WORKER_CONCURRENCY, batchRanges.length) },
+    async () => {
       while (nextRangeIndex < batchRanges.length) {
+        if (isStopped()) {
+          if (isFirestoreWriteQuotaExhausted()) throw new FirestoreQuotaExceededError();
+          throw new DOMException('Upload aborted', 'AbortError');
+        }
         const current = batchRanges[nextRangeIndex++];
-        await uploadSingleRange(current.start, current.end);
+        await uploadSingleRange(current);
       }
-    });
-
-    await Promise.all(workers);
-
-    try {
-      await updateDoc(assetRef, {
-        status: 'ready'
-      });
-    } catch (err) {
-      rethrowIfPermissionDenied(err, OperationType.UPDATE, assetPath);
-      throw err;
     }
-  } finally {
-    // Once native upload succeeds (or if native temp file was consumed), clean up only on success below
+  );
+
+  await Promise.all([manifestCreatePromise, ...workers]);
+
+  await ensureFirestoreWriteAllowed();
+  try {
+    await updateDoc(assetRef, {
+      status: 'ready'
+    });
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExhausted();
+      throw new FirestoreQuotaExceededError();
+    }
+    rethrowIfPermissionDenied(err, OperationType.UPDATE, assetPath);
+    throw err;
   }
 
   if (canStreamNativeFile && options.preparedSource) {
     releasePreparedMediaSource(options.preparedSource);
   } else if (preReadChunks) {
-    // Cache locally for instant playback if memory permits (non-fatal)
-    await cacheMediaBlobLocally(mediaId, preReadChunks, finalMime, safeFilename);
+    const chunksSnapshot = preReadChunks.slice();
+    void cacheMediaBlobLocally(mediaId, chunksSnapshot, finalMime, safeFilename).catch(() => {});
   }
 
-  onProgress?.(100);
+  const totalSec = Math.max(0.1, (performance.now() - uploadStartTime) / 1000);
+  emitProgress(100, totalBytes, totalBytes, Math.round(totalBytes / totalSec));
   return `${CHUNKED_MEDIA_PREFIX}${mediaId}`;
 }
 
+async function fetchChunkBatchViaRest(
+  mediaId: string,
+  indices: number[],
+  idToken: string | null
+): Promise<Map<number, Uint8Array> | null> {
+  const { projectId, databaseId, apiKey } = getFirestoreRestConfig();
+  if (!projectId || !apiKey || typeof fetch === 'undefined') return null;
+
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(databaseId)}/documents:batchGet?key=${encodeURIComponent(apiKey)}`;
+
+  const docNames = indices.map(
+    (idx) =>
+      `projects/${projectId}/databases/${databaseId}/documents/mediaAssets/${mediaId}/chunks/${padChunkIndex(idx)}`
+  );
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (idToken) {
+    headers['Authorization'] = `Bearer ${idToken}`;
+  }
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ documents: docNames })
+  });
+
+  if (!resp.ok) return null;
+  const results = (await resp.json()) as Array<{
+    found?: {
+      fields?: {
+        index?: { integerValue?: string | number };
+        data?: { stringValue?: string };
+      };
+    };
+  }>;
+
+  if (!Array.isArray(results)) return null;
+  const decoded = new Map<number, Uint8Array>();
+  for (const entry of results) {
+    const fields = entry?.found?.fields;
+    const rawIdx = fields?.index?.integerValue;
+    const rawB64 = fields?.data?.stringValue;
+    if (rawIdx !== undefined && rawB64) {
+      const idx = Number(rawIdx);
+      if (Number.isInteger(idx) && idx >= 0) {
+        decoded.set(idx, base64ToUint8Array(rawB64));
+      }
+    }
+  }
+  return decoded.size === indices.length ? decoded : null;
+}
+
 /**
- * Downloads and reassembles a chunked media asset into a fast, seekable Blob ObjectURL.
+ * Downloads and reassembles a chunked media asset into a fast, seekable Blob ObjectURL
+ * using parallel HTTP/2 batchGet streams (with automatic getDoc fallback).
  */
 export async function resolveChunkedMediaToObjectUrl(
   mediaUrl: string,
@@ -933,13 +1673,13 @@ export async function resolveChunkedMediaToObjectUrl(
     const assetPath = `mediaAssets/${mediaId}`;
     const assetRef = doc(db, 'mediaAssets', mediaId);
 
-    let assetSnap;
-    try {
-      assetSnap = await getDoc(assetRef);
-    } catch (err) {
-      rethrowIfPermissionDenied(err, OperationType.GET, assetPath);
-      throw err;
-    }
+    const [assetSnap, idToken] = await Promise.all([
+      getDoc(assetRef).catch((err) => {
+        rethrowIfPermissionDenied(err, OperationType.GET, assetPath);
+        throw err;
+      }),
+      auth.currentUser ? auth.currentUser.getIdToken().catch(() => null) : Promise.resolve(null)
+    ]);
 
     if (!assetSnap.exists()) {
       throw new Error('Shared media file is no longer available.');
@@ -962,38 +1702,70 @@ export async function resolveChunkedMediaToObjectUrl(
     const orderedChunks: Uint8Array[] = new Array(totalChunks);
 
     let loadedCount = 0;
-    let nextChunkIdx = 0;
     onProgress?.(2);
 
-    const DOWNLOAD_CONCURRENCY = 10;
-    const workers = Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, totalChunks) }, async () => {
-      while (nextChunkIdx < totalChunks) {
-        const idx = nextChunkIdx++;
-        const docId = padChunkIndex(idx);
-        const chunkPath = `${assetPath}/chunks/${docId}`;
-        const chunkRef = doc(db, 'mediaAssets', mediaId, 'chunks', docId);
+    const BATCH_GET_SIZE = 8;
+    const batches: number[][] = [];
+    for (let i = 0; i < totalChunks; i += BATCH_GET_SIZE) {
+      const group: number[] = [];
+      for (let j = i; j < Math.min(i + BATCH_GET_SIZE, totalChunks); j++) {
+        group.push(j);
+      }
+      batches.push(group);
+    }
 
-        let attempt = 0;
-        while (true) {
-          try {
-            const snap = await getDoc(chunkRef);
-            if (!snap.exists()) {
-              throw new Error(`Missing media chunk ${idx + 1}/${totalChunks}`);
-            }
-            const chunkData = snap.data() as { data?: string };
-            if (!chunkData.data) {
-              throw new Error(`Empty media chunk ${idx + 1}/${totalChunks}`);
-            }
-            orderedChunks[idx] = base64ToUint8Array(chunkData.data);
-            loadedCount++;
+    let nextBatchIdx = 0;
+    const DOWNLOAD_WORKERS = 6;
+
+    const workers = Array.from({ length: Math.min(DOWNLOAD_WORKERS, batches.length) }, async () => {
+      while (nextBatchIdx < batches.length) {
+        const group = batches[nextBatchIdx++];
+        let resolvedViaRest = false;
+
+        try {
+          const batchMap = await fetchChunkBatchViaRest(mediaId, group, idToken);
+          if (batchMap) {
+            batchMap.forEach((bytes, idx) => {
+              orderedChunks[idx] = bytes;
+            });
+            loadedCount += group.length;
             onProgress?.(Math.min(99, Math.max(3, Math.round((loadedCount / totalChunks) * 98))));
-            break;
-          } catch (err) {
-            rethrowIfPermissionDenied(err, OperationType.GET, chunkPath);
-            attempt++;
-            if (attempt >= 3) throw err;
-            await new Promise((r) => setTimeout(r, 350 * attempt));
+            resolvedViaRest = true;
           }
+        } catch {
+          // Fall back to SDK getDoc below
+        }
+
+        if (!resolvedViaRest) {
+          await Promise.all(
+            group.map(async (idx) => {
+              const docId = padChunkIndex(idx);
+              const chunkPath = `${assetPath}/chunks/${docId}`;
+              const chunkRef = doc(db, 'mediaAssets', mediaId, 'chunks', docId);
+              let attempt = 0;
+              while (true) {
+                try {
+                  const snap = await getDoc(chunkRef);
+                  if (!snap.exists()) {
+                    throw new Error(`Missing media chunk ${idx + 1}/${totalChunks}`);
+                  }
+                  const chunkData = snap.data() as { data?: string };
+                  if (!chunkData.data) {
+                    throw new Error(`Empty media chunk ${idx + 1}/${totalChunks}`);
+                  }
+                  orderedChunks[idx] = base64ToUint8Array(chunkData.data);
+                  loadedCount++;
+                  onProgress?.(Math.min(99, Math.max(3, Math.round((loadedCount / totalChunks) * 98))));
+                  break;
+                } catch (err) {
+                  rethrowIfPermissionDenied(err, OperationType.GET, chunkPath);
+                  attempt++;
+                  if (attempt >= 3) throw err;
+                  await new Promise((r) => setTimeout(r, 300 * attempt));
+                }
+              }
+            })
+          );
         }
       }
     });

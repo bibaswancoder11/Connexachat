@@ -174,7 +174,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const interval = setInterval(() => {
       updateUserPresence(uid, 'online');
-    }, 45000); // Heartbeat every 45s
+    }, 150000); // Heartbeat every 2.5m (isUserOnline window is 3m)
 
     const handleUnload = () => {
       updateUserPresence(uid, 'offline');

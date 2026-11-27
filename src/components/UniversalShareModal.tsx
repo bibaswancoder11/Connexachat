@@ -12,20 +12,25 @@ import {
   FileText,
   Smile,
   ArrowLeft,
-  AlertCircle
+  AlertCircle,
+  Scissors
 } from 'lucide-react';
 import { UserProfile, ChatRoom } from '../types';
 import { isUserBlockedLocally } from '../services/blockService';
 import { getOrCreateChat, sendMessage } from '../services/chatService';
 import {
-  uploadLargeMedia,
   MAX_VIDEO_SIZE_BYTES,
   MAX_VIDEO_SIZE_MB,
   PreparedMediaSource,
-  releasePreparedMediaSource
+  releasePreparedMediaSource,
+  startSpeculativeMediaUpload,
+  subscribeSpeculativeUpload
 } from '../services/mediaStorageService';
+import { enqueueMultiChatMediaShare } from '../services/pendingUploadsService';
 import { EmojiPickerPopup } from './EmojiPickerPopup';
 import { getDomainFromUrl, normalizeUrl } from '../utils/urlUtils';
+import { processVideoFile } from '../utils/mediaUtils';
+import { VideoTrimModal } from './VideoTrimModal';
 
 export interface UniversalShareItem {
   type: 'image' | 'video' | 'file';
@@ -38,6 +43,7 @@ export interface UniversalShareItem {
   thumbnailUrl?: string;
   duration?: number;
   error?: string;
+  needsTrim?: boolean;
 }
 
 export interface UniversalSharePayload {
@@ -116,6 +122,9 @@ export const UniversalShareModal: React.FC<UniversalShareModalProps> = ({
   const [showEmojiPicker, setShowEmojiPicker] = useState<boolean>(false);
   const [isSending, setIsSending] = useState<boolean>(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [shareItems, setShareItems] = useState<UniversalShareItem[]>(payload.items || []);
+  const [trimmingItemIdx, setTrimmingItemIdx] = useState<number | null>(null);
+  const [isProcessingTrimResult, setIsProcessingTrimResult] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>(() => {
     const errItem = payload.items?.find(i => i.error);
     return errItem?.error || '';
@@ -123,36 +132,70 @@ export const UniversalShareModal: React.FC<UniversalShareModalProps> = ({
 
   const captionInputRef = useRef<HTMLInputElement>(null);
 
-  // Sync caption when a new share payload arrives
+  const [preUploadProgress, setPreUploadProgress] = useState<number | null>(null);
+
+  // Sync payload items when a new external share arrives and auto-open VideoTrimModal if an oversized video needs trimming
   useEffect(() => {
+    const initialList = payload.items || [];
+    setShareItems(initialList);
+
     const rawCap = payload.caption ?? payload.text ?? '';
     if (payload.type === 'link' && payload.url) {
       setCaption(rawCap.replace(payload.url, '').trim());
     } else {
       setCaption(rawCap);
     }
-    const errItem = payload.items?.find(i => i.error);
+    const errItem = initialList.find(i => i.error);
     setErrorMessage(errItem?.error || '');
     setUploadProgress(null);
+    setPreUploadProgress(null);
+
+    const autoTrimIdx = initialList.findIndex(
+      i => i.type === 'video' && i.needsTrim && i.file
+    );
+    setTrimmingItemIdx(autoTrimIdx >= 0 ? autoTrimIdx : null);
   }, [payload]);
+
+  // Kick off parallel background pre-uploading for ready shareItems
+  useEffect(() => {
+    const unsubscribers: Array<() => void> = [];
+    if (shareItems.length > 0) {
+      shareItems.forEach((item, idx) => {
+        if (!item.error && item.preparedSource) {
+          startSpeculativeMediaUpload(item.preparedSource, currentUser.uid);
+          if (idx === 0) {
+            unsubscribers.push(
+              subscribeSpeculativeUpload(item.preparedSource, (pct) => {
+                setPreUploadProgress(pct);
+              })
+            );
+          }
+        }
+      });
+    }
+
+    return () => {
+      unsubscribers.forEach(u => u());
+    };
+  }, [shareItems, currentUser.uid]);
 
   const handleCancelAndCleanup = () => {
     if (isSending) return;
-    payload.items?.forEach(item => releasePreparedMediaSource(item.preparedSource));
+    shareItems.forEach(item => releasePreparedMediaSource(item.preparedSource));
     onClose();
   };
 
   // Support Escape key to cancel
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isSending) {
-        payload.items?.forEach(item => releasePreparedMediaSource(item.preparedSource));
+      if (e.key === 'Escape' && !isSending && trimmingItemIdx === null) {
+        shareItems.forEach(item => releasePreparedMediaSource(item.preparedSource));
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, isSending, payload]);
+  }, [onClose, isSending, trimmingItemIdx, shareItems]);
 
   // Build WhatsApp-style categorized recipients list (Accepted Friends & Active Groups ONLY)
   const allRecipients = useMemo(() => {
@@ -267,19 +310,86 @@ export const UniversalShareModal: React.FC<UniversalShareModalProps> = ({
     }
   };
 
+  const getTrimmableBlob = (item?: UniversalShareItem): File | Blob | null => {
+    if (!item || item.type !== 'video') return null;
+    if (item.file) return item.file;
+    if (item.preparedSource?.chunks && item.preparedSource.chunks.length > 0) {
+      return new File(
+        item.preparedSource.chunks as BlobPart[],
+        item.filename || 'video.mp4',
+        { type: item.mimeType || 'video/mp4' }
+      );
+    }
+    return null;
+  };
+
+  const handleOpenVideoTrim = (index: number) => {
+    const target = shareItems[index];
+    if (getTrimmableBlob(target)) {
+      setTrimmingItemIdx(index);
+    }
+  };
+
+  const handleTrimComplete = async (trimmedFile: File) => {
+    const idx = trimmingItemIdx;
+    setTrimmingItemIdx(null);
+    if (idx === null) return;
+
+    setIsProcessingTrimResult(true);
+    setErrorMessage('');
+    try {
+      const meta = await processVideoFile(trimmedFile);
+      let nextErr = '';
+      setShareItems((prev) => {
+        const next = [...prev];
+        if (next[idx]?.preparedSource) {
+          releasePreparedMediaSource(next[idx].preparedSource);
+        }
+        next[idx] = {
+          type: 'video',
+          dataUrl: meta.dataUrl,
+          file: trimmedFile,
+          preparedSource: meta.preparedSource,
+          filename: trimmedFile.name,
+          size: meta.size,
+          mimeType: meta.mimeType,
+          thumbnailUrl: meta.thumbnailUrl,
+          duration: meta.duration
+        };
+        const remainingErr = next.find(i => i.error);
+        nextErr = remainingErr?.error || '';
+        return next;
+      });
+      setErrorMessage(nextErr);
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to prepare trimmed video clip.');
+    } finally {
+      setIsProcessingTrimResult(false);
+    }
+  };
+
   // Perform WhatsApp-style multi-recipient send (supports videos & files up to 55MB)
   const handleSend = async () => {
-    if (selectedRecipientIds.length === 0 || isSending) return;
+    if (selectedRecipientIds.length === 0 || isSending || isProcessingTrimResult) return;
 
     // Validate item errors or size limits before starting
-    if (payload.items && payload.items.length > 0) {
-      for (const item of payload.items) {
+    if (shareItems.length > 0) {
+      for (let i = 0; i < shareItems.length; i++) {
+        const item = shareItems[i];
         if (item.error) {
+          if (item.type === 'video' && item.needsTrim && item.file) {
+            setTrimmingItemIdx(i);
+            return;
+          }
           setErrorMessage(item.error);
           return;
         }
         const itemBytes = item.preparedSource?.size ?? item.file?.size ?? item.size ?? 0;
         if (itemBytes > MAX_VIDEO_SIZE_BYTES) {
+          if (item.type === 'video' && getTrimmableBlob(item)) {
+            setTrimmingItemIdx(i);
+            return;
+          }
           setErrorMessage(
             `${item.type === 'video' ? 'Video' : 'File'} is too large (${(itemBytes / (1024 * 1024)).toFixed(1)}MB). Maximum supported size is ${MAX_VIDEO_SIZE_MB}MB.`
           );
@@ -292,114 +402,77 @@ export const UniversalShareModal: React.FC<UniversalShareModalProps> = ({
     setUploadProgress(null);
     setErrorMessage('');
 
-    const dispatchedChatIds: string[] = [];
-
     try {
-      // Pre-upload media/files ONCE so sharing a 55MB video to multiple friends doesn't upload multiple times
-      let preparedItems: UniversalShareItem[] = payload.items || [];
-      if ((payload.type === 'media' || payload.type === 'file') && preparedItems.length > 0) {
-        const uploadedList: UniversalShareItem[] = [];
-        for (let idx = 0; idx < preparedItems.length; idx++) {
-          const rawItem = preparedItems[idx];
-          const resolvedUrl = await uploadLargeMedia({
-            preparedSource: rawItem.preparedSource,
-            blob: rawItem.file,
-            dataUrl: rawItem.dataUrl,
-            mimeType: rawItem.mimeType,
-            filename: rawItem.filename,
-            uploaderId: currentUser.uid,
-            onProgress: (pct) => {
-              const overall = Math.round(((idx * 100 + pct) / preparedItems.length));
-              setUploadProgress(overall);
+      // Resolve all selected 1-on-1 & group chat IDs in parallel (~50-120ms)
+      const resolvedChatIds = (
+        await Promise.all(
+          selectedRecipientIds.map(async (recId) => {
+            const target = allRecipients.find(r => r.id === recId);
+            if (!target) return null;
+            if (target.chatId) return target.chatId;
+            if (target.friendUid) {
+              return await getOrCreateChat(currentUser.uid, target.friendUid);
             }
-          });
-          releasePreparedMediaSource(rawItem.preparedSource);
-          rawItem.dataUrl = resolvedUrl;
-          rawItem.file = undefined;
-          rawItem.preparedSource = undefined;
-          uploadedList.push({
-            ...rawItem,
-            dataUrl: resolvedUrl,
-            file: undefined,
-            preparedSource: undefined
-          });
-        }
-        preparedItems = uploadedList;
-        setUploadProgress(100);
+            return null;
+          })
+        )
+      ).filter((id): id is string => Boolean(id));
+
+      if (resolvedChatIds.length === 0) {
+        setIsSending(false);
+        return;
       }
 
-      for (const recId of selectedRecipientIds) {
-        const target = allRecipients.find(r => r.id === recId);
-        if (!target) continue;
+      // 1. Media & File Shares (Videos & Documents up to 55MB):
+      // Hand off to background upload queue (which seamlessly joins the speculative pre-upload!)
+      // so the modal closes IMMEDIATELY and shows live WhatsApp-style uploading bubbles in chat!
+      if ((payload.type === 'media' || payload.type === 'file') && shareItems.length > 0) {
+        enqueueMultiChatMediaShare({
+          targetChatIds: resolvedChatIds,
+          senderProfile: currentUser,
+          caption,
+          items: shareItems.map(item => ({
+            type: item.type,
+            dataUrl: item.dataUrl,
+            file: item.file,
+            preparedSource: item.preparedSource,
+            mimeType: item.mimeType,
+            thumbnailUrl: item.thumbnailUrl,
+            duration: item.duration,
+            filename: item.filename,
+            size: item.size
+          }))
+        });
+        onSuccess?.(resolvedChatIds);
+        return;
+      }
 
-        let targetChatId = target.chatId;
-        if (!targetChatId && target.friendUid) {
-          targetChatId = await getOrCreateChat(currentUser.uid, target.friendUid);
-        }
-        if (!targetChatId) continue;
-
-        dispatchedChatIds.push(targetChatId);
-
-        // 1. Sending Link
-        if (payload.type === 'link' && payload.url) {
-          const finalUrl = normalizeUrl(payload.url);
-          const trimmedCaption = caption.trim();
-          const finalMsg = trimmedCaption
-            ? `${trimmedCaption}\n${finalUrl}`
-            : (payload.title && !finalUrl.includes(payload.title) ? `${payload.title}\n${finalUrl}` : finalUrl);
-          await sendMessage(targetChatId, currentUser.uid, finalMsg, 'text', undefined, currentUser);
-        }
-        // 2. Sending Media & Mixed Items (Images, Videos up to 55MB, Documents)
-        else if ((payload.type === 'media' || payload.type === 'file') && preparedItems.length > 0) {
-          for (let i = 0; i < preparedItems.length; i++) {
-            const item = preparedItems[i];
-            const itemCaption = i === 0 ? caption.trim() : '';
-
-            if (item.type === 'file') {
-              await sendMessage(
-                targetChatId,
-                currentUser.uid,
-                itemCaption,
-                'file',
-                item.dataUrl,
-                currentUser,
-                {
-                  filename: item.filename || 'Document',
-                  mediaSize: item.size,
-                  fileType: item.mimeType || 'application/octet-stream'
-                }
-              );
-            } else {
-              await sendMessage(
-                targetChatId,
-                currentUser.uid,
-                itemCaption,
-                item.type,
-                item.dataUrl,
-                currentUser,
-                {
-                  mediaThumbnail: item.thumbnailUrl,
-                  mediaDuration: item.duration,
-                  mediaSize: item.size,
-                  filename: item.filename,
-                  fileType: item.mimeType
-                }
-              );
-            }
-          }
-        }
-        // 3. Sending Text
-        else {
-          const textToSend = caption.trim() || payload.text?.trim() || '';
-          if (textToSend) {
-            await sendMessage(targetChatId, currentUser.uid, textToSend, 'text', undefined, currentUser);
-          }
+      // 2. Link or Plain Text Shares: dispatch to all selected chats in parallel
+      if (payload.type === 'link' && payload.url) {
+        const finalUrl = normalizeUrl(payload.url);
+        const trimmedCaption = caption.trim();
+        const finalMsg = trimmedCaption
+          ? `${trimmedCaption}\n${finalUrl}`
+          : (payload.title && !finalUrl.includes(payload.title) ? `${payload.title}\n${finalUrl}` : finalUrl);
+        await Promise.all(
+          resolvedChatIds.map(chatId =>
+            sendMessage(chatId, currentUser.uid, finalMsg, 'text', undefined, currentUser)
+          )
+        );
+      } else {
+        const textToSend = caption.trim() || payload.text?.trim() || '';
+        if (textToSend) {
+          await Promise.all(
+            resolvedChatIds.map(chatId =>
+              sendMessage(chatId, currentUser.uid, textToSend, 'text', undefined, currentUser)
+            )
+          );
         }
       }
 
-      onSuccess?.(dispatchedChatIds);
+      onSuccess?.(resolvedChatIds);
     } catch (err: any) {
-      console.error('Error dispatching shared content:', err);
+      console.warn('Error dispatching shared content:', err);
       setErrorMessage(err?.message || 'Failed to send shared item. Please check your connection and try again.');
       setIsSending(false);
       setUploadProgress(null);
@@ -550,10 +623,10 @@ export const UniversalShareModal: React.FC<UniversalShareModalProps> = ({
           )}
 
           {/* 2. Media Preview (Photos / Videos — single or multiple) */}
-          {payload.type === 'media' && payload.items && payload.items.length > 0 && (
+          {payload.type === 'media' && shareItems.length > 0 && (
             <div className="flex items-center gap-3 bg-white dark:bg-slate-800 p-2 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xs">
               <div className="flex items-center gap-1.5 overflow-x-auto max-w-[140px] shrink-0">
-                {payload.items.slice(0, 3).map((item, idx) => (
+                {shareItems.slice(0, 3).map((item, idx) => (
                   <div
                     key={idx}
                     className="w-12 h-12 rounded-xl overflow-hidden bg-slate-900 shrink-0 relative flex items-center justify-center border border-slate-200 dark:border-slate-700"
@@ -580,41 +653,72 @@ export const UniversalShareModal: React.FC<UniversalShareModalProps> = ({
 
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
-                  {payload.items[0].type === 'video' ? (
+                  {shareItems[0].type === 'video' ? (
                     <VideoIcon className="w-4 h-4 text-purple-500 shrink-0" />
                   ) : (
                     <ImageIcon className="w-4 h-4 text-blue-500 shrink-0" />
                   )}
                   <span className="truncate">
-                    {payload.items.length > 1
-                      ? `${payload.items.length} items ready to share`
-                      : payload.items[0].type === 'video'
+                    {shareItems.length > 1
+                      ? `${shareItems.length} items ready to share`
+                      : shareItems[0].type === 'video'
                         ? 'Video clip'
                         : 'Photo'}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                  {payload.items[0].filename || formatBytes(payload.items[0].size)}
+                  {shareItems[0].filename || formatBytes(shareItems[0].size)}
+                  {isProcessingTrimResult ? (
+                    <span className="ml-1.5 text-blue-600 dark:text-blue-400 font-semibold">
+                      • Preparing trimmed clip...
+                    </span>
+                  ) : preUploadProgress !== null && preUploadProgress > 0 && !shareItems[0].error ? (
+                    <span className="ml-1.5 text-emerald-600 dark:text-emerald-400 font-semibold">
+                      • {preUploadProgress >= 100 ? 'Ready for instant send' : `Pre-uploading ${preUploadProgress}%`}
+                    </span>
+                  ) : null}
                 </p>
               </div>
+
+              {(() => {
+                const trimIdx = shareItems.findIndex(item => Boolean(getTrimmableBlob(item)));
+                if (trimIdx < 0) return null;
+                return (
+                  <button
+                    type="button"
+                    disabled={isProcessingTrimResult || isSending}
+                    onClick={() => handleOpenVideoTrim(trimIdx)}
+                    className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-blue-100 dark:bg-blue-950/60 hover:bg-blue-200 dark:hover:bg-blue-900/70 text-blue-700 dark:text-blue-300 text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
+                    title="Trim video segment"
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    <span>{shareItems[trimIdx].needsTrim ? 'Trim <55MB' : 'Trim'}</span>
+                  </button>
+                );
+              })()}
             </div>
           )}
 
           {/* 3. Document / File Preview */}
-          {payload.type === 'file' && payload.items && payload.items.length > 0 && (
+          {payload.type === 'file' && shareItems.length > 0 && (
             <div className="flex items-center gap-3 bg-white dark:bg-slate-800 p-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xs">
               <div className="w-11 h-11 bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-400 rounded-xl shrink-0 flex flex-col items-center justify-center font-bold text-[10px] border border-amber-200/70 dark:border-amber-800/60">
                 <FileText className="w-4 h-4 mb-0.5" />
-                <span>{getFileExtensionBadge(payload.items[0].filename, payload.items[0].mimeType)}</span>
+                <span>{getFileExtensionBadge(shareItems[0].filename, shareItems[0].mimeType)}</span>
               </div>
               <div className="min-w-0 flex-1">
                 <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                  {payload.items.length > 1
-                    ? `${payload.items.length} documents (${payload.items[0].filename || 'Files'})`
-                    : (payload.items[0].filename || 'Document')}
+                  {shareItems.length > 1
+                    ? `${shareItems.length} documents (${shareItems[0].filename || 'Files'})`
+                    : (shareItems[0].filename || 'Document')}
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  {formatBytes(payload.items[0].size)}
+                  {formatBytes(shareItems[0].size)}
+                  {preUploadProgress !== null && preUploadProgress > 0 && (
+                    <span className="ml-1.5 text-emerald-600 dark:text-emerald-400 font-semibold">
+                      • {preUploadProgress >= 100 ? 'Ready for instant send' : `Pre-uploading ${preUploadProgress}%`}
+                    </span>
+                  )}
                 </p>
               </div>
             </div>
@@ -632,9 +736,24 @@ export const UniversalShareModal: React.FC<UniversalShareModalProps> = ({
 
         {/* Inline Error Banner if any */}
         {errorMessage && (
-          <div className="px-4 py-2 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-900/60 flex items-center gap-2 text-xs text-rose-700 dark:text-rose-300 shrink-0">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span className="flex-1">{errorMessage}</span>
+          <div className="px-4 py-2 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-900/60 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span className="truncate">{errorMessage}</span>
+            </div>
+            {(() => {
+              const trimIdx = shareItems.findIndex(item => item.needsTrim && getTrimmableBlob(item));
+              if (trimIdx < 0) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => handleOpenVideoTrim(trimIdx)}
+                  className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold shrink-0 cursor-pointer whitespace-nowrap"
+                >
+                  Trim Video
+                </button>
+              );
+            })()}
           </div>
         )}
 
@@ -775,6 +894,15 @@ export const UniversalShareModal: React.FC<UniversalShareModalProps> = ({
           </div>
         </div>
       </div>
+
+      {trimmingItemIdx !== null && getTrimmableBlob(shareItems[trimmingItemIdx]) && (
+        <VideoTrimModal
+          file={getTrimmableBlob(shareItems[trimmingItemIdx])!}
+          filename={shareItems[trimmingItemIdx]?.filename}
+          onClose={() => setTrimmingItemIdx(null)}
+          onTrimComplete={handleTrimComplete}
+        />
+      )}
     </div>
   );
 };

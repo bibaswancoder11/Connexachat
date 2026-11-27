@@ -37,7 +37,9 @@ import {
   Link as LinkIcon,
   Globe,
   FileText,
-  UserPlus
+  UserPlus,
+  RotateCcw,
+  Scissors
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { isUserOnline } from '../services/userService';
@@ -49,15 +51,26 @@ import {
   requestMicrophonePermission, 
   requestCameraPermission, 
   downloadVideoDataUrl,
+  formatMediaDuration,
   MAX_VIDEO_SIZE_BYTES,
   MAX_VIDEO_SIZE_MB,
   VideoMetadata 
 } from '../utils/mediaUtils';
 import {
   isChunkedMediaUrl,
+  isServerMediaUrl,
   prepareFileForUpload,
-  releasePreparedMediaSource
+  releasePreparedMediaSource,
+  startSpeculativeMediaUpload,
+  subscribeSpeculativeUpload
 } from '../services/mediaStorageService';
+import {
+  PendingOutgoingUpload,
+  subscribePendingUploadsForChat,
+  enqueueSingleChatMediaUpload,
+  cancelPendingUpload,
+  retryPendingUpload
+} from '../services/pendingUploadsService';
 import { 
   subscribeToMessages, 
   sendMessage, 
@@ -83,6 +96,7 @@ import { AudioVoiceMessage } from './AudioVoiceMessage';
 import { ShareMediaModal } from './ShareMediaModal';
 import { ShareLinkModal } from './ShareLinkModal';
 import { EmojiPickerPopup } from './EmojiPickerPopup';
+import { VideoTrimModal } from './VideoTrimModal';
 import { getEmojiInfo } from '../utils/emojiUtils';
 import { 
   openUrlInBrowser, 
@@ -128,10 +142,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
   // Media Attachments & Upload Progress
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [selectedVideo, setSelectedVideo] = useState<VideoMetadata | null>(null);
+  const [stagedPreUploadPct, setStagedPreUploadPct] = useState<number | null>(null);
+  const [pendingUploads, setPendingUploads] = useState<PendingOutgoingUpload[]>([]);
   const [isProcessingMedia, setIsProcessingMedia] = useState(false);
   const [mediaProcessingLabel, setMediaProcessingLabel] = useState('');
   const [uploadProgressPercent, setUploadProgressPercent] = useState<number | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [videoToTrim, setVideoToTrim] = useState<{ file: File | Blob; filename?: string } | null>(null);
   const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [showAttachMenu, setShowAttachMenu] = useState(false);
@@ -229,20 +246,49 @@ export const ChatView: React.FC<ChatViewProps> = ({
   useEffect(() => {
     if (!chat.id || !userProfile) return;
 
-    // Mark read
-    markChatAsRead(chat.id, userProfile.uid);
+    // Mark read (only updates chat doc if unread count > 0)
+    const currentUnread = chat.unreadCounts?.[userProfile.uid] ?? 0;
+    void markChatAsRead(chat.id, userProfile.uid, currentUnread);
 
     const unsubscribe = subscribeToMessages(chat.id, (msgs) => {
       setMessages(msgs);
     });
 
-    return () => unsubscribe();
+    const unsubPending = subscribePendingUploadsForChat(chat.id, (items) => {
+      setPendingUploads(items);
+    });
+
+    return () => {
+      unsubscribe();
+      unsubPending();
+    };
   }, [chat.id, userProfile]);
 
-  // Scroll to bottom on new messages
+  // Track speculative pre-upload progress while a video is staged in the attachment preview bar
+  useEffect(() => {
+    if (!selectedVideo?.preparedSource || !userProfile?.uid) {
+      setStagedPreUploadPct(null);
+      return;
+    }
+    startSpeculativeMediaUpload(selectedVideo.preparedSource, userProfile.uid);
+    return subscribeSpeculativeUpload(selectedVideo.preparedSource, (pct) => {
+      setStagedPreUploadPct(pct);
+    });
+  }, [selectedVideo, userProfile?.uid]);
+
+  const prevPendingCountRef = useRef(0);
+
+  // Scroll to bottom on new messages or newly queued background uploads
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
+
+  useEffect(() => {
+    if (pendingUploads.length > prevPendingCountRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+    prevPendingCountRef.current = pendingUploads.length;
+  }, [pendingUploads.length]);
 
   // Typing indicator trigger
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -329,11 +375,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
       return;
     }
     if (file.size > MAX_VIDEO_SIZE_BYTES) {
-      setMediaError(
-        `Video file is too large (${(file.size / (1024 * 1024)).toFixed(1)}MB). Maximum supported video size is ${MAX_VIDEO_SIZE_MB}MB.`
-      );
       if (videoInputRef.current) videoInputRef.current.value = '';
       if (cameraInputRef.current) cameraInputRef.current.value = '';
+      setVideoToTrim({ file, filename: file.name });
       return;
     }
     setIsProcessingMedia(true);
@@ -346,6 +390,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
       });
       if (selectedVideo?.preparedSource) {
         releasePreparedMediaSource(selectedVideo.preparedSource);
+      }
+      if (meta.preparedSource && userProfile?.uid) {
+        startSpeculativeMediaUpload(meta.preparedSource, userProfile.uid);
       }
       setSelectedVideo(meta);
       setSelectedImage(null);
@@ -369,7 +416,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  // Process & send document files (PDF, Word, TXT, Excel, ZIP, etc. up to 55MB)
+  // Process & send document files (PDF, Word, TXT, Excel, ZIP, etc. up to 55MB) instantaneously in background
   const processAndSendDocumentFile = async (file: File) => {
     if (!userProfile || !chat.id || isBlocked) return;
     setMediaError(null);
@@ -381,42 +428,36 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     setIsProcessingMedia(true);
     setUploadProgressPercent(0);
-    setMediaProcessingLabel(`Reading ${file.name}...`);
-    let preparedDoc: Awaited<ReturnType<typeof prepareFileForUpload>> | undefined;
+    setMediaProcessingLabel(`Preparing ${file.name}...`);
     try {
-      preparedDoc = await prepareFileForUpload(
+      const preparedDoc = await prepareFileForUpload(
         file,
         file.name,
         file.type || 'application/octet-stream',
         (pct) => {
-          setMediaProcessingLabel(`Reading ${file.name} (${pct}%)...`);
+          setUploadProgressPercent(pct);
+          setMediaProcessingLabel(`Preparing ${file.name} (${pct}%)...`);
         }
       );
-      setMediaProcessingLabel(`Uploading ${file.name} (0%)...`);
-      await sendMessage(
-        chat.id,
-        userProfile.uid,
-        '',
-        'file',
-        undefined,
-        userProfile,
-        {
-          mediaBlob: file,
-          mediaPreparedSource: preparedDoc,
-          filename: file.name,
-          mediaSize: preparedDoc.size || file.size,
-          fileType: preparedDoc.mimeType || file.type || 'application/octet-stream',
-          onUploadProgress: (pct) => {
-            setUploadProgressPercent(pct);
-            setMediaProcessingLabel(`Uploading ${file.name} (${pct}%)...`);
-          }
-        }
-      );
+      setIsProcessingMedia(false);
+      setUploadProgressPercent(null);
+      setMediaProcessingLabel('');
+
+      enqueueSingleChatMediaUpload({
+        chatId: chat.id,
+        senderProfile: userProfile,
+        text: '',
+        type: 'file',
+        mediaBlob: file,
+        preparedSource: preparedDoc,
+        filename: file.name,
+        mediaSize: preparedDoc.size || file.size,
+        fileType: preparedDoc.mimeType || file.type || 'application/octet-stream'
+      });
     } catch (err: any) {
-      console.error('Failed to attach document:', err);
+      console.warn('Failed to attach document:', err);
       setMediaError(err?.message || 'Could not upload document file.');
     } finally {
-      releasePreparedMediaSource(preparedDoc);
       setIsProcessingMedia(false);
       setUploadProgressPercent(null);
       setMediaProcessingLabel('');
@@ -515,44 +556,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     try {
       if (imgToSend) {
-        await sendMessage(chat.id, userProfile.uid, textToSend, 'image', imgToSend, userProfile);
+        await sendMessage(chat.id, userProfile.uid, textToSend, 'image', imgToSend, userProfile, {
+          participants: chat.participants
+        });
       } else if (vidToSend) {
-        setIsProcessingMedia(true);
-        setUploadProgressPercent(0);
-        setMediaProcessingLabel('Uploading video (0%)...');
-        try {
-          await sendMessage(
-            chat.id,
-            userProfile.uid,
-            textToSend,
-            'video',
-            vidToSend.dataUrl,
-            userProfile,
-            {
-              mediaBlob: vidToSend.file,
-              mediaPreparedSource: vidToSend.preparedSource,
-              mediaThumbnail: vidToSend.thumbnailUrl,
-              mediaDuration: vidToSend.duration,
-              mediaSize: vidToSend.size,
-              filename: vidToSend.filename,
-              fileType: vidToSend.mimeType,
-              onUploadProgress: (pct) => {
-                setUploadProgressPercent(pct);
-                setMediaProcessingLabel(`Uploading video (${pct}%)...`);
-              }
-            }
-          );
-        } finally {
-          releasePreparedMediaSource(vidToSend.preparedSource);
-          setIsProcessingMedia(false);
-          setUploadProgressPercent(null);
-          setMediaProcessingLabel('');
-        }
+        // Instant 0ms WhatsApp-style background send: unlocks chat immediately while parallel streams finish!
+        enqueueSingleChatMediaUpload({
+          chatId: chat.id,
+          senderProfile: userProfile,
+          text: textToSend,
+          type: 'video',
+          mediaUrl: vidToSend.dataUrl,
+          mediaBlob: vidToSend.file,
+          preparedSource: vidToSend.preparedSource,
+          mediaThumbnail: vidToSend.thumbnailUrl,
+          mediaDuration: vidToSend.duration,
+          mediaSize: vidToSend.size,
+          filename: vidToSend.filename,
+          fileType: vidToSend.mimeType
+        });
       } else {
-        await sendMessage(chat.id, userProfile.uid, textToSend, 'text', undefined, userProfile);
+        await sendMessage(chat.id, userProfile.uid, textToSend, 'text', undefined, userProfile, {
+          participants: chat.participants
+        });
       }
     } catch (err: any) {
-      console.error('Error sending message:', err);
+      console.warn('Could not send message:', err);
       setMediaError(err?.message || 'Failed to send message. Please check your connection and try again.');
     }
   };
@@ -581,7 +610,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
         const reader = new FileReader();
         reader.onloadend = async () => {
           if (typeof reader.result === 'string' && userProfile && chat.id) {
-            await sendMessage(chat.id, userProfile.uid, 'Voice Note', 'audio', reader.result, userProfile);
+            try {
+              await sendMessage(chat.id, userProfile.uid, 'Voice Note', 'audio', reader.result, userProfile, {
+                participants: chat.participants
+              });
+            } catch (err: any) {
+              console.warn('Could not send voice note:', err);
+              setMediaError(err?.message || 'Could not send voice note.');
+            }
           }
         };
         reader.readAsDataURL(blob);
@@ -665,8 +701,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setIsDeleting(true);
     try {
       await deleteMessageForEveryone(chat.id, confirmDeleteModal.id, confirmDeleteModal.callId);
-    } catch (err) {
-      console.error('Error deleting message for everyone:', err);
+    } catch (err: any) {
+      console.warn('Error deleting message for everyone:', err);
+      setMediaError(err?.message || 'Could not delete message.');
     } finally {
       setIsDeleting(false);
       setConfirmDeleteModal(null);
@@ -678,8 +715,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setIsDeleting(true);
     try {
       await deleteMessageForMe(chat.id, confirmDeleteModal.id, userProfile.uid, chat.participants || []);
-    } catch (err) {
-      console.error('Error deleting message for me:', err);
+    } catch (err: any) {
+      console.warn('Error deleting message for me:', err);
+      setMediaError(err?.message || 'Could not delete message.');
     } finally {
       setIsDeleting(false);
       setConfirmDeleteModal(null);
@@ -691,8 +729,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setIsClearingCallLogs(true);
     try {
       await clearAllCallLogsInChat(chat.id, userProfile.uid, mode, chat.participants || []);
-    } catch (err) {
-      console.error('Error clearing call logs:', err);
+    } catch (err: any) {
+      console.warn('Error clearing call logs:', err);
+      setMediaError(err?.message || 'Could not clear call logs.');
     } finally {
       setIsClearingCallLogs(false);
       setShowClearCallLogsModal(false);
@@ -938,7 +977,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       {/* Message Stream */}
       <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-4">
-        {visibleMessages.length === 0 ? (
+        {visibleMessages.length === 0 && pendingUploads.filter(p => !messages.some(m => m.clientUploadId === p.tempId)).length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center p-8 space-y-3">
             <div className="p-4 bg-blue-100 dark:bg-blue-950/60 rounded-3xl text-blue-600 dark:text-blue-400">
               <Smile className="w-8 h-8" />
@@ -1187,7 +1226,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             </button>
                           ) : (
                             <a
-                              href={msg.mediaUrl}
+                              href={
+                                isServerMediaUrl(msg.mediaUrl)
+                                  ? msg.mediaUrl.includes('?')
+                                    ? `${msg.mediaUrl}&download=1`
+                                    : `${msg.mediaUrl}?download=1`
+                                  : msg.mediaUrl
+                              }
                               download={msg.filename || `document-${Date.now()}`}
                               onClick={(e) => e.stopPropagation()}
                               className={`p-2 rounded-xl shrink-0 transition-colors cursor-pointer ${
@@ -1435,6 +1480,167 @@ export const ChatView: React.FC<ChatViewProps> = ({
           })
         )}
 
+        {/* Instant Outgoing Background Uploads (WhatsApp-style non-blocking video & file bubbles with live MB/s speed) */}
+        {pendingUploads
+          .filter((up) => !messages.some((m) => m.clientUploadId === up.tempId))
+          .map((up) => {
+            const totalMb = up.mediaSize ? (up.mediaSize / (1024 * 1024)).toFixed(1) : null;
+            const speedLabel =
+              up.speedBytesPerSec >= 1024 * 1024
+                ? `${(up.speedBytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`
+                : up.speedBytesPerSec > 0
+                  ? `${Math.round(up.speedBytesPerSec / 1024)} KB/s`
+                  : '';
+
+            return (
+              <div key={up.tempId} className="flex flex-col items-end animate-in fade-in slide-in-from-bottom-1 duration-150">
+                <div className="max-w-[85%] md:max-w-[70%] bg-blue-600 text-white rounded-2xl rounded-br-2px p-3.5 shadow-2xs space-y-2">
+                  {up.type === 'video' ? (
+                    <div className="relative rounded-2xl overflow-hidden w-64 sm:w-72 h-44 bg-slate-950 border border-white/15">
+                      {up.mediaThumbnail ? (
+                        <img
+                          src={up.mediaThumbnail}
+                          alt="Uploading video"
+                          className="w-full h-full object-cover opacity-65"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center bg-slate-900 text-slate-400">
+                          <Film className="w-8 h-8 opacity-60" />
+                        </div>
+                      )}
+
+                      {totalMb && (
+                        <div className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-xs text-[10px] font-semibold text-white">
+                          {totalMb} MB
+                        </div>
+                      )}
+
+                      {up.mediaDuration ? (
+                        <div className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-xs text-[10px] font-mono text-white">
+                          {formatMediaDuration(up.mediaDuration)}
+                        </div>
+                      ) : null}
+
+                      <div className="absolute inset-0 bg-black/45 flex flex-col items-center justify-center gap-2 p-3 text-center">
+                        {up.status === 'error' ? (
+                          <div className="flex flex-col items-center gap-2">
+                            <span className="text-[11px] font-semibold text-rose-200 px-2">
+                              {up.error || 'Upload interrupted'}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => retryPendingUpload(up.tempId)}
+                                className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer shadow-md"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>Retry</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => cancelPendingUpload(up.tempId)}
+                                className="px-2.5 py-1.5 rounded-xl bg-white/15 hover:bg-rose-600 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                                <span>Cancel</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="px-4 py-2.5 bg-black/75 backdrop-blur-md rounded-2xl border border-white/15 flex flex-col items-center gap-1.5 min-w-[148px]">
+                            <div className="flex items-center gap-2">
+                              <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
+                              <span className="text-xs font-bold text-white">
+                                Uploading {up.progress}%
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => cancelPendingUpload(up.tempId)}
+                                className="p-1 rounded-full hover:bg-white/20 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                                title="Cancel upload"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <div className="w-full h-1.5 bg-white/20 rounded-full overflow-hidden">
+                              <div
+                                className="h-full bg-blue-400 transition-all duration-150 rounded-full"
+                                style={{ width: `${Math.max(4, up.progress)}%` }}
+                              />
+                            </div>
+                            {speedLabel && (
+                              <span className="text-[10px] font-mono text-blue-200">
+                                {speedLabel}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded-2xl bg-blue-700/60 border border-blue-400/40 flex flex-col gap-2 w-64 sm:w-72">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <div className="p-2 rounded-xl bg-white/20 text-white shrink-0">
+                            {up.status === 'error' ? (
+                              <AlertTriangle className="w-4 h-4 text-amber-300" />
+                            ) : (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="font-semibold text-xs truncate">
+                              {up.filename || (up.type === 'image' ? 'Photo' : 'Document')}
+                            </p>
+                            <p className="text-[10px] text-blue-100">
+                              {up.status === 'error'
+                                ? 'Upload failed'
+                                : `Uploading ${up.progress}%${speedLabel ? ` • ${speedLabel}` : ''}`}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {up.status === 'error' && (
+                            <button
+                              type="button"
+                              onClick={() => retryPendingUpload(up.tempId)}
+                              className="p-1.5 rounded-lg bg-white/20 hover:bg-white/30 text-white cursor-pointer"
+                              title="Retry upload"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => cancelPendingUpload(up.tempId)}
+                            className="p-1.5 rounded-lg bg-white/15 hover:bg-rose-500/80 text-white cursor-pointer"
+                            title="Cancel upload"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      {up.status === 'uploading' && (
+                        <div className="w-full h-1.5 bg-white/20 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-white transition-all duration-150 rounded-full"
+                            style={{ width: `${Math.max(4, up.progress)}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {up.text && (
+                    <p className="text-xs md:text-sm whitespace-pre-wrap break-words">
+                      {up.text}
+                    </p>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
         {/* Typing Indicator */}
         {typingText && (
           <div className="flex items-center gap-2 text-xs text-slate-400 font-medium italic animate-pulse">
@@ -1498,26 +1704,59 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 </span>
                 <span className="text-[10px] text-slate-500 dark:text-slate-400 block truncate">
                   {isProcessingMedia
-                    ? 'Streaming media chunks securely'
-                    : 'Add optional text caption below and tap Send (up to 55MB)'}
+                    ? 'Preparing fast stream chunks...'
+                    : selectedVideo && stagedPreUploadPct !== null && stagedPreUploadPct > 0
+                      ? stagedPreUploadPct >= 100
+                        ? 'Ready for instant 0s send — add optional caption & tap Send'
+                        : `Pre-uploading in background (${stagedPreUploadPct}%) — tap Send anytime`
+                      : 'Add optional text caption below and tap Send (up to 55MB)'}
                 </span>
               </div>
             </div>
 
             {!isProcessingMedia && (
-              <button
-                type="button"
-                onClick={() => {
-                  releasePreparedMediaSource(selectedVideo?.preparedSource);
-                  setSelectedImage(null);
-                  setSelectedVideo(null);
-                }}
-                className="px-2.5 py-1.5 bg-slate-200 dark:bg-slate-700 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 rounded-xl text-xs font-semibold transition-colors shrink-0 flex items-center gap-1 cursor-pointer min-h-[36px]"
-                title="Cancel attachment"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>Cancel</span>
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {selectedVideo && (selectedVideo.file || selectedVideo.preparedSource?.chunks) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sourceBlob =
+                        selectedVideo.file ||
+                        (selectedVideo.preparedSource?.chunks
+                          ? new File(
+                              selectedVideo.preparedSource.chunks as BlobPart[],
+                              selectedVideo.filename || 'video.mp4',
+                              { type: selectedVideo.mimeType || 'video/mp4' }
+                            )
+                          : null);
+                      if (sourceBlob) {
+                        setVideoToTrim({
+                          file: sourceBlob,
+                          filename: selectedVideo.filename || 'video.mp4'
+                        });
+                      }
+                    }}
+                    className="px-2.5 py-1.5 bg-blue-100 dark:bg-blue-950/60 hover:bg-blue-200 dark:hover:bg-blue-900/70 text-blue-700 dark:text-blue-300 rounded-xl text-xs font-semibold transition-colors shrink-0 flex items-center gap-1 cursor-pointer min-h-[36px]"
+                    title="Trim video segment"
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    <span>Trim</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    releasePreparedMediaSource(selectedVideo?.preparedSource);
+                    setSelectedImage(null);
+                    setSelectedVideo(null);
+                  }}
+                  className="px-2.5 py-1.5 bg-slate-200 dark:bg-slate-700 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 rounded-xl text-xs font-semibold transition-colors shrink-0 flex items-center gap-1 cursor-pointer min-h-[36px]"
+                  title="Cancel attachment"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Cancel</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -2144,6 +2383,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Video Trimmer Modal (auto-opens for >55MB videos or manual Trim action) */}
+      {videoToTrim && (
+        <VideoTrimModal
+          file={videoToTrim.file}
+          filename={videoToTrim.filename}
+          onClose={() => setVideoToTrim(null)}
+          onTrimComplete={(trimmedFile) => {
+            setVideoToTrim(null);
+            processAndSetVideoFile(trimmedFile);
+          }}
+        />
       )}
 
       {/* Share Link Modal */}

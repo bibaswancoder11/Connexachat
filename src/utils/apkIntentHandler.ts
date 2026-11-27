@@ -219,10 +219,12 @@ export async function processIncomingFilesForSharing(files: FileList | File[]): 
           items.push({
             type: 'video',
             dataUrl: '',
+            file,
+            needsTrim: true,
             filename: file.name,
             size: file.size,
             mimeType: file.type || 'video/mp4',
-            error: `Video file "${file.name || 'clip'}" is ${(file.size / (1024 * 1024)).toFixed(1)}MB. Maximum supported video size is ${MAX_VIDEO_SIZE_MB}MB.`
+            error: `Video file "${file.name || 'clip'}" is ${(file.size / (1024 * 1024)).toFixed(1)}MB. Trim it under ${MAX_VIDEO_SIZE_MB}MB to send.`
           });
           continue;
         }

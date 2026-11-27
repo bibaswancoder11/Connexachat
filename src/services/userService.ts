@@ -14,6 +14,14 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { UserProfile } from '../types';
+import {
+  ensureFirestoreWriteAllowed,
+  isQuotaExceededError,
+  markFirestoreWriteQuotaExhausted
+} from '../utils/firestoreQuotaGuard';
+import { getRelayUserOverride, relayUpdateUser } from './relayClient';
+
+const lastPresenceWriteByUid = new Map<string, { status: 'online' | 'offline'; at: number }>();
 
 // Generate a random 4-digit unique tag e.g. "#4829"
 export const generateUserTag = (): string => {
@@ -107,14 +115,20 @@ export const getUserProfile = async (uid: string): Promise<UserProfile | null> =
         lastSeen: data.lastSeen || serverTimestamp(),
         createdAt: data.createdAt || serverTimestamp()
       };
-      saveLocalRegisteredAccount(prof);
-      return prof;
+      const relayOverride = getRelayUserOverride(uid);
+      const mergedProf = relayOverride ? ({ ...prof, ...relayOverride, uid } as UserProfile) : prof;
+      saveLocalRegisteredAccount(mergedProf);
+      return mergedProf;
     }
   } catch (error) {
     console.warn('Error fetching user profile from Firestore:', error);
   }
 
-  return localMatch || null;
+  const relayOnly = getRelayUserOverride(uid);
+  if (localMatch || relayOnly) {
+    return { ...(localMatch || ({} as UserProfile)), ...(relayOnly || {}), uid } as UserProfile;
+  }
+  return null;
 };
 
 export const checkUsernameAvailable = async (username: string): Promise<boolean> => {
@@ -164,12 +178,35 @@ export const createUserProfile = async (
   // Always save to local accounts registry
   saveLocalRegisteredAccount(profile);
 
-  try {
-    await setDoc(doc(db, 'users', uid), profile, { merge: true });
-    // Reserve username mapping
-    await setDoc(doc(db, 'usernames', cleanUsername), { uid }, { merge: true });
-  } catch (err) {
-    console.warn('Could not persist profile to Firestore, saved locally:', err);
+  let savedToFs = false;
+  if (await ensureFirestoreWriteAllowed({ silent: true })) {
+    try {
+      await setDoc(doc(db, 'users', uid), profile, { merge: true });
+      // Reserve username mapping
+      await setDoc(doc(db, 'usernames', cleanUsername), { uid }, { merge: true });
+      savedToFs = true;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreWriteQuotaExhausted();
+      } else {
+        console.warn('Could not persist profile to Firestore, saved locally:', err);
+      }
+    }
+  }
+
+  if (!savedToFs) {
+    void relayUpdateUser(uid, {
+      uid,
+      email: profile.email,
+      displayName: profile.displayName,
+      username: profile.username,
+      userTag: profile.userTag,
+      photoURL: profile.photoURL,
+      bio: profile.bio,
+      status: 'online',
+      lastSeen: Date.now(),
+      createdAt: Date.now()
+    });
   }
 
   return profile;
@@ -211,30 +248,68 @@ export const updateUserProfile = async (
   }
   saveLocalRegisteredAccount(updatedProf);
 
-  // 2. Persist to Firestore with merge: true (handles existing or newly created documents safely)
-  try {
-    const ref = doc(db, 'users', uid);
-    await setDoc(ref, {
-      ...updates,
-      lastSeen: serverTimestamp()
-    }, { merge: true });
-  } catch (e) {
-    console.warn('Firestore update profile warning:', e);
+  // 2. Persist to Firestore with merge: true (or sync via server relay when quota is exhausted)
+  let savedToFs = false;
+  if (await ensureFirestoreWriteAllowed({ silent: true })) {
+    try {
+      const ref = doc(db, 'users', uid);
+      await setDoc(
+        ref,
+        {
+          ...updates,
+          lastSeen: serverTimestamp()
+        },
+        { merge: true }
+      );
+      savedToFs = true;
+    } catch (e) {
+      if (isQuotaExceededError(e)) {
+        markFirestoreWriteQuotaExhausted();
+      } else {
+        console.warn('Firestore update profile warning:', e);
+      }
+    }
+  }
+
+  if (!savedToFs) {
+    const cleanUpdates: Record<string, any> = { ...updates, lastSeen: Date.now() };
+    delete cleanUpdates.createdAt;
+    void relayUpdateUser(uid, cleanUpdates);
   }
 
   return updatedProf;
 };
 
-export const updateUserPresence = async (uid: string, status: 'online' | 'offline' = 'online'): Promise<void> => {
+export const updateUserPresence = async (
+  uid: string,
+  status: 'online' | 'offline' = 'online'
+): Promise<void> => {
   if (!uid) return;
+
+  const now = Date.now();
+  const prev = lastPresenceWriteByUid.get(uid);
+  // Throttle repeated 'online' heartbeats to at most once per 2 minutes (isUserOnline window is 3 minutes)
+  if (prev && prev.status === status && status === 'online' && now - prev.at < 120000) {
+    return;
+  }
+
+  if (!(await ensureFirestoreWriteAllowed({ silent: true }))) {
+    return;
+  }
+
   try {
+    lastPresenceWriteByUid.set(uid, { status, at: now });
     const ref = doc(db, 'users', uid);
     await updateDoc(ref, {
       status,
       lastSeen: serverTimestamp()
     });
   } catch (e) {
-    console.warn('Firestore presence update warning:', e);
+    if (isQuotaExceededError(e)) {
+      markFirestoreWriteQuotaExhausted();
+    } else {
+      console.warn('Firestore presence update warning:', e);
+    }
   }
 };
 
@@ -371,18 +446,43 @@ export const saveUserPushToken = async (
 ): Promise<void> => {
   if (!uid || !token) return;
   const tokenKey = token.replace(/[^a-zA-Z0-9_-]/g, '_').slice(-80);
+  const dedupeKey = `connexa_push_tok_${uid}_${tokenKey}`;
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(dedupeKey) === token) {
+      return;
+    }
+  } catch {
+    // ignore
+  }
+
+  const tokenRecord = {
+    token,
+    platform,
+    updatedAt: Date.now()
+  };
+
+  if (!(await ensureFirestoreWriteAllowed({ silent: true }))) {
+    await relayUpdateUser(uid, { pushTokens: { [tokenKey]: tokenRecord } });
+    return;
+  }
+
   try {
     const userRef = doc(db, 'users', uid);
     await updateDoc(userRef, {
-      [`pushTokens.${tokenKey}`]: {
-        token,
-        platform,
-        updatedAt: Date.now()
-      }
+      [`pushTokens.${tokenKey}`]: tokenRecord
     });
-    console.log(`✅ Stored ${platform} push token for user ${uid}`);
+    try {
+      localStorage.setItem(dedupeKey, token);
+    } catch {
+      // ignore
+    }
   } catch (e) {
-    console.warn('Could not save push token to Firestore:', e);
+    if (isQuotaExceededError(e)) {
+      markFirestoreWriteQuotaExhausted();
+      await relayUpdateUser(uid, { pushTokens: { [tokenKey]: tokenRecord } });
+    } else {
+      console.warn('Could not save push token to Firestore:', e);
+    }
   }
 };
 
@@ -395,20 +495,45 @@ export const saveUserPushSubscription = async (
     const json = typeof sub.toJSON === 'function' ? sub.toJSON() : sub;
     if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) return;
     const subKey = btoa(json.endpoint).replace(/[^a-zA-Z0-9_-]/g, '_').slice(-60);
+    const sig = `${json.endpoint}|${json.keys.p256dh}|${json.keys.auth}`;
+    const dedupeKey = `connexa_push_sub_${uid}_${subKey}`;
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem(dedupeKey) === sig) {
+        return;
+      }
+    } catch {
+      // ignore
+    }
+
+    const subRecord = {
+      endpoint: json.endpoint,
+      keys: {
+        p256dh: json.keys.p256dh,
+        auth: json.keys.auth
+      },
+      updatedAt: Date.now()
+    };
+
+    if (!(await ensureFirestoreWriteAllowed({ silent: true }))) {
+      await relayUpdateUser(uid, { pushSubscriptions: { [subKey]: subRecord } });
+      return;
+    }
+
     const userRef = doc(db, 'users', uid);
     await updateDoc(userRef, {
-      [`pushSubscriptions.${subKey}`]: {
-        endpoint: json.endpoint,
-        keys: {
-          p256dh: json.keys.p256dh,
-          auth: json.keys.auth
-        },
-        updatedAt: Date.now()
-      }
+      [`pushSubscriptions.${subKey}`]: subRecord
     });
-    console.log(`✅ Stored Web Push subscription for user ${uid}`);
+    try {
+      localStorage.setItem(dedupeKey, sig);
+    } catch {
+      // ignore
+    }
   } catch (e) {
-    console.warn('Could not save push subscription to Firestore:', e);
+    if (isQuotaExceededError(e)) {
+      markFirestoreWriteQuotaExhausted();
+    } else {
+      console.warn('Could not save push subscription to Firestore:', e);
+    }
   }
 };
 
@@ -437,39 +562,47 @@ export const deleteUserProfile = async (uid: string): Promise<boolean> => {
       if (localAcc) username = localAcc.username || '';
     }
 
-    // 2. Delete user document from Firestore
-    await deleteDoc(userDocRef).catch(e => console.warn('Error deleting user doc:', e));
+    if (await ensureFirestoreWriteAllowed({ silent: true })) {
+      // 2. Delete user document from Firestore
+      await deleteDoc(userDocRef).catch(e => {
+        if (isQuotaExceededError(e)) markFirestoreWriteQuotaExhausted();
+        else console.warn('Error deleting user doc:', e);
+      });
 
-    // 3. Delete username mapping from Firestore
-    if (username) {
-      const cleanUsername = username.toLowerCase().trim().replace(/[^a-z0-9_]/g, '');
-      if (cleanUsername) {
-        await deleteDoc(doc(db, 'usernames', cleanUsername)).catch(e => console.warn('Error releasing username:', e));
+      // 3. Delete username mapping from Firestore
+      if (username) {
+        const cleanUsername = username.toLowerCase().trim().replace(/[^a-z0-9_]/g, '');
+        if (cleanUsername) {
+          await deleteDoc(doc(db, 'usernames', cleanUsername)).catch(e => {
+            if (isQuotaExceededError(e)) markFirestoreWriteQuotaExhausted();
+            else console.warn('Error releasing username:', e);
+          });
+        }
       }
-    }
 
-    // 4. Remove friend requests involving this user
-    try {
-      const reqsRef = collection(db, 'friendRequests');
-      const qFrom = query(reqsRef, where('fromUid', '==', uid));
-      const snapFrom = await getDocs(qFrom);
-      snapFrom.forEach(d => deleteDoc(d.ref).catch(() => {}));
+      // 4. Remove friend requests involving this user
+      try {
+        const reqsRef = collection(db, 'friendRequests');
+        const qFrom = query(reqsRef, where('fromUid', '==', uid));
+        const snapFrom = await getDocs(qFrom);
+        snapFrom.forEach(d => deleteDoc(d.ref).catch(() => {}));
 
-      const qTo = query(reqsRef, where('toUid', '==', uid));
-      const snapTo = await getDocs(qTo);
-      snapTo.forEach(d => deleteDoc(d.ref).catch(() => {}));
-    } catch (e) {
-      console.warn('Could not clean friend requests during user deletion:', e);
-    }
+        const qTo = query(reqsRef, where('toUid', '==', uid));
+        const snapTo = await getDocs(qTo);
+        snapTo.forEach(d => deleteDoc(d.ref).catch(() => {}));
+      } catch (e) {
+        console.warn('Could not clean friend requests during user deletion:', e);
+      }
 
-    // 5. Remove friendships involving this user
-    try {
-      const friendsRef = collection(db, 'friends');
-      const qFriends = query(friendsRef, where('users', 'array-contains', uid));
-      const snapFriends = await getDocs(qFriends);
-      snapFriends.forEach(d => deleteDoc(d.ref).catch(() => {}));
-    } catch (e) {
-      console.warn('Could not clean friendships during user deletion:', e);
+      // 5. Remove friendships involving this user
+      try {
+        const friendsRef = collection(db, 'friends');
+        const qFriends = query(friendsRef, where('users', 'array-contains', uid));
+        const snapFriends = await getDocs(qFriends);
+        snapFriends.forEach(d => deleteDoc(d.ref).catch(() => {}));
+      } catch (e) {
+        console.warn('Could not clean friendships during user deletion:', e);
+      }
     }
 
     // 6. Clean up local accounts cache and storage keys
@@ -486,7 +619,7 @@ export const deleteUserProfile = async (uid: string): Promise<boolean> => {
 
     return true;
   } catch (err) {
-    console.error('Error during deleteUserProfile:', err);
+    console.warn('Error during deleteUserProfile:', err);
     throw err;
   }
 };

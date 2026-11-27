@@ -99,7 +99,8 @@
         "type": { "type": "string", "description": "Message type: text, image, video, audio, file, system" },
         "reactions": { "type": "object", "description": "Reactions map { [uid]: emoji }" },
         "timestamp": { "type": "string", "description": "Message sent timestamp" },
-        "readBy": { "type": "array", "description": "Array of user IDs who read the message" }
+        "readBy": { "type": "array", "description": "Array of user IDs who read the message" },
+        "clientUploadId": { "type": "string", "description": "Client-side background upload correlation ID" }
       },
       "required": ["chatId", "senderId"]
     },

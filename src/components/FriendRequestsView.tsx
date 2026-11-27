@@ -31,7 +31,7 @@ export const FriendRequestsView: React.FC<FriendRequestsViewProps> = ({
     try {
       await acceptFriendRequest(request);
     } catch (err) {
-      console.error('Error accepting friend request:', err);
+      console.warn('Error accepting friend request:', err);
     } finally {
       setProcessingId(null);
     }
@@ -42,7 +42,7 @@ export const FriendRequestsView: React.FC<FriendRequestsViewProps> = ({
     try {
       await rejectOrCancelFriendRequest(requestId);
     } catch (err) {
-      console.error('Error rejecting request:', err);
+      console.warn('Error rejecting request:', err);
     } finally {
       setProcessingId(null);
     }
@@ -50,11 +50,10 @@ export const FriendRequestsView: React.FC<FriendRequestsViewProps> = ({
 
   const handleRemoveFriend = async (targetUid: string) => {
     if (!userProfile) return;
-    if (!confirm('Are you sure you want to remove this friend?')) return;
     try {
       await removeFriend(userProfile.uid, targetUid);
     } catch (err) {
-      console.error('Error removing friend:', err);
+      console.warn('Error removing friend:', err);
     }
   };
 
@@ -64,7 +63,7 @@ export const FriendRequestsView: React.FC<FriendRequestsViewProps> = ({
       const chatId = await getOrCreateChat(userProfile.uid, targetUid);
       onSelectChat(chatId);
     } catch (err) {
-      console.error('Error opening chat:', err);
+      console.warn('Error opening chat:', err);
     }
   };
 

@@ -1,19 +1,34 @@
-import { 
-  doc, 
-  setDoc, 
-  deleteDoc, 
-  getDoc, 
-  collection, 
-  query, 
-  where, 
-  onSnapshot, 
-  serverTimestamp, 
-  getDocs
+import {
+  doc,
+  setDoc,
+  deleteDoc,
+  getDoc,
+  collection,
+  query,
+  where,
+  onSnapshot,
+  serverTimestamp
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { UserProfile, FriendRequest, FriendRelation } from '../types';
 import { getUserProfile } from './userService';
 import { dispatchBackgroundPushNotification } from './notificationService';
+import {
+  ensureFirestoreWriteAllowed,
+  handleCaughtFirestoreWriteError,
+  isQuotaExceededError,
+  markFirestoreWriteQuotaExhausted
+} from '../utils/firestoreQuotaGuard';
+import {
+  isRelayFriend,
+  mergeFriendRequestsWithRelay,
+  mergeFriendUidsWithRelay,
+  relayAcceptFriendRequest,
+  relayRejectFriendRequest,
+  relayRemoveFriend,
+  relaySendFriendRequest,
+  subscribeRelayUserState
+} from './relayClient';
 
 export const getFriendshipId = (uid1: string, uid2: string): string => {
   return [uid1, uid2].sort().join('_');
@@ -24,13 +39,13 @@ export const getFriendRequestId = (fromUid: string, toUid: string): string => {
 };
 
 export const sendFriendRequest = async (
-  currentUser: UserProfile, 
+  currentUser: UserProfile,
   targetUser: UserProfile
 ): Promise<void> => {
   const reqId = getFriendRequestId(currentUser.uid, targetUser.uid);
   const reqRef = doc(db, 'friendRequests', reqId);
 
-  const requestData: FriendRequest = {
+  const baseData: FriendRequest = {
     id: reqId,
     fromUid: currentUser.uid,
     fromUsername: currentUser.username,
@@ -39,12 +54,30 @@ export const sendFriendRequest = async (
     toUid: targetUser.uid,
     toUsername: targetUser.username,
     status: 'pending',
-    createdAt: serverTimestamp()
+    createdAt: Date.now()
   };
 
-  await setDoc(reqRef, requestData);
+  let wroteToFs = false;
+  if (await ensureFirestoreWriteAllowed({ silent: true })) {
+    try {
+      await setDoc(reqRef, {
+        ...baseData,
+        createdAt: serverTimestamp()
+      });
+      wroteToFs = true;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreWriteQuotaExhausted();
+      } else {
+        handleCaughtFirestoreWriteError(err);
+      }
+    }
+  }
 
-  // Dispatch background push notification to target user
+  if (!wroteToFs) {
+    await relaySendFriendRequest(baseData);
+  }
+
   dispatchBackgroundPushNotification({
     recipientUids: [targetUser.uid],
     title: '👋 New Friend Request',
@@ -55,25 +88,36 @@ export const sendFriendRequest = async (
       friendUid: currentUser.uid,
       tab: 'friends'
     }
-  }).catch(e => console.warn('Friend request push dispatch warning:', e));
+  }).catch((e) => console.warn('Friend request push dispatch warning:', e));
 };
 
-export const acceptFriendRequest = async (
-  request: FriendRequest
-): Promise<void> => {
+export const acceptFriendRequest = async (request: FriendRequest): Promise<void> => {
   const friendshipId = getFriendshipId(request.fromUid, request.toUid);
-  
-  // Create friend relationship doc
-  await setDoc(doc(db, 'friends', friendshipId), {
-    id: friendshipId,
-    users: [request.fromUid, request.toUid].sort() as [string, string],
-    createdAt: serverTimestamp()
-  });
 
-  // Delete or update friend request
-  await deleteDoc(doc(db, 'friendRequests', request.id));
+  let wroteToFs = false;
+  if (await ensureFirestoreWriteAllowed({ silent: true })) {
+    try {
+      await setDoc(doc(db, 'friends', friendshipId), {
+        id: friendshipId,
+        users: [request.fromUid, request.toUid].sort() as [string, string],
+        createdAt: serverTimestamp()
+      });
 
-  // Dispatch background push notification to original requester
+      await deleteDoc(doc(db, 'friendRequests', request.id));
+      wroteToFs = true;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreWriteQuotaExhausted();
+      } else {
+        handleCaughtFirestoreWriteError(err);
+      }
+    }
+  }
+
+  if (!wroteToFs) {
+    await relayAcceptFriendRequest(request);
+  }
+
   dispatchBackgroundPushNotification({
     recipientUids: [request.fromUid],
     title: '🎉 Friend Request Accepted',
@@ -84,85 +128,144 @@ export const acceptFriendRequest = async (
       friendUid: request.toUid,
       tab: 'friends'
     }
-  }).catch(e => console.warn('Friend accept push dispatch warning:', e));
+  }).catch((e) => console.warn('Friend accept push dispatch warning:', e));
 };
 
 export const rejectOrCancelFriendRequest = async (requestId: string): Promise<void> => {
-  await deleteDoc(doc(db, 'friendRequests', requestId));
+  if (await ensureFirestoreWriteAllowed({ silent: true })) {
+    try {
+      await deleteDoc(doc(db, 'friendRequests', requestId));
+      void relayRejectFriendRequest(requestId).catch(() => {});
+      return;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreWriteQuotaExhausted();
+      } else {
+        handleCaughtFirestoreWriteError(err);
+      }
+    }
+  }
+
+  await relayRejectFriendRequest(requestId);
 };
 
 export const removeFriend = async (uid1: string, uid2: string): Promise<void> => {
   const friendshipId = getFriendshipId(uid1, uid2);
-  await deleteDoc(doc(db, 'friends', friendshipId));
+  if (await ensureFirestoreWriteAllowed({ silent: true })) {
+    try {
+      await deleteDoc(doc(db, 'friends', friendshipId));
+      void relayRemoveFriend(friendshipId).catch(() => {});
+      return;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreWriteQuotaExhausted();
+      } else {
+        handleCaughtFirestoreWriteError(err);
+      }
+    }
+  }
 
-  // Optionally delete chat as well or keep chat history
+  await relayRemoveFriend(friendshipId);
 };
 
 export const checkIsFriend = async (uid1: string, uid2: string): Promise<boolean> => {
+  if (isRelayFriend(uid1, uid2)) return true;
   const friendshipId = getFriendshipId(uid1, uid2);
   const friendshipDoc = await getDoc(doc(db, 'friends', friendshipId));
   return friendshipDoc.exists();
 };
 
 export const subscribeToIncomingRequests = (
-  uid: string, 
+  uid: string,
   callback: (requests: FriendRequest[]) => void
 ) => {
-  const q = query(
-    collection(db, 'friendRequests'),
-    where('toUid', '==', uid)
-  );
+  const q = query(collection(db, 'friendRequests'), where('toUid', '==', uid));
+  let latestFs: FriendRequest[] = [];
 
-  return onSnapshot(
-    q, 
+  const emit = () => {
+    callback(mergeFriendRequestsWithRelay(latestFs, uid, 'incoming'));
+  };
+
+  const unsubFs = onSnapshot(
+    q,
     (snapshot) => {
       const list: FriendRequest[] = [];
       snapshot.forEach((d) => {
         list.push(d.data() as FriendRequest);
       });
-      callback(list);
+      latestFs = list;
+      emit();
     },
     (err) => {
       console.warn('Error listening to incoming requests:', err);
+      emit();
     }
   );
+
+  const unsubRelay = subscribeRelayUserState(uid, emit);
+  return () => {
+    unsubFs();
+    unsubRelay();
+  };
 };
 
 export const subscribeToOutgoingRequests = (
-  uid: string, 
+  uid: string,
   callback: (requests: FriendRequest[]) => void
 ) => {
-  const q = query(
-    collection(db, 'friendRequests'),
-    where('fromUid', '==', uid)
-  );
+  const q = query(collection(db, 'friendRequests'), where('fromUid', '==', uid));
+  let latestFs: FriendRequest[] = [];
 
-  return onSnapshot(
-    q, 
+  const emit = () => {
+    callback(mergeFriendRequestsWithRelay(latestFs, uid, 'outgoing'));
+  };
+
+  const unsubFs = onSnapshot(
+    q,
     (snapshot) => {
       const list: FriendRequest[] = [];
       snapshot.forEach((d) => {
         list.push(d.data() as FriendRequest);
       });
-      callback(list);
+      latestFs = list;
+      emit();
     },
     (err) => {
       console.warn('Error listening to outgoing requests:', err);
+      emit();
     }
   );
+
+  const unsubRelay = subscribeRelayUserState(uid, emit);
+  return () => {
+    unsubFs();
+    unsubRelay();
+  };
 };
 
 export const subscribeToFriends = (
-  currentUid: string, 
+  currentUid: string,
   callback: (friends: UserProfile[]) => void
 ) => {
-  const q = query(
-    collection(db, 'friends'),
-    where('users', 'array-contains', currentUid)
-  );
+  const q = query(collection(db, 'friends'), where('users', 'array-contains', currentUid));
+  let latestFsUids: string[] = [];
+  let disposed = false;
 
-  return onSnapshot(
-    q, 
+  const emit = async () => {
+    if (disposed) return;
+    const mergedUids = mergeFriendUidsWithRelay(latestFsUids, currentUid);
+    if (mergedUids.length === 0) {
+      callback([]);
+      return;
+    }
+    const profiles = await Promise.all(mergedUids.map((uid) => getUserProfile(uid)));
+    if (!disposed) {
+      callback(profiles.filter((p): p is UserProfile => p !== null));
+    }
+  };
+
+  const unsubFs = onSnapshot(
+    q,
     async (snapshot) => {
       const friendUids: string[] = [];
       snapshot.forEach((d) => {
@@ -170,20 +273,22 @@ export const subscribeToFriends = (
         const otherUid = data.users.find((u) => u !== currentUid);
         if (otherUid) friendUids.push(otherUid);
       });
-
-      if (friendUids.length === 0) {
-        callback([]);
-        return;
-      }
-
-      // Fetch friend profiles
-      const profiles = await Promise.all(
-        friendUids.map((uid) => getUserProfile(uid))
-      );
-      callback(profiles.filter((p): p is UserProfile => p !== null));
+      latestFsUids = friendUids;
+      await emit();
     },
     (err) => {
       console.warn('Error listening to friends list:', err);
+      void emit();
     }
   );
+
+  const unsubRelay = subscribeRelayUserState(currentUid, () => {
+    void emit();
+  });
+
+  return () => {
+    disposed = true;
+    unsubFs();
+    unsubRelay();
+  };
 };

@@ -92,7 +92,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
       onGroupCreated(chatId);
       onClose();
     } catch (err) {
-      console.error('Error creating group chat:', err);
+      console.warn('Error creating group chat:', err);
       setError('Failed to create group. Please try again.');
     } finally {
       setLoading(false);

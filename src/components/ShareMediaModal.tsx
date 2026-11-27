@@ -10,20 +10,24 @@ import {
   Users2, 
   Plus,
   Play,
-  ArrowLeft
+  ArrowLeft,
+  Scissors
 } from 'lucide-react';
 import { UserProfile, ChatRoom } from '../types';
 import { isUserBlockedLocally } from '../services/blockService';
 import { getOrCreateChat, sendMessage } from '../services/chatService';
 import {
-  uploadLargeMedia,
+  MAX_VIDEO_SIZE_BYTES,
   PreparedMediaSource,
-  releasePreparedMediaSource
+  releasePreparedMediaSource,
+  startSpeculativeMediaUpload
 } from '../services/mediaStorageService';
+import { enqueueMultiChatMediaShare } from '../services/pendingUploadsService';
 import { compressImage } from '../utils/imageUtils';
-import { processVideoFile } from '../utils/mediaUtils';
+import { isSupportedVideoFile, processVideoFile } from '../utils/mediaUtils';
 import { EnlargeableAvatar } from './EnlargeableAvatar';
 import { PendingSharePayload } from '../utils/apkIntentHandler';
+import { VideoTrimModal } from './VideoTrimModal';
 
 export interface SharedMediaItem {
   type: 'image' | 'video';
@@ -75,6 +79,9 @@ export const ShareMediaModal: React.FC<ShareMediaModalProps> = ({
   const [sendingRecipientId, setSendingRecipientId] = useState<string | null>(null);
   const [sentRecipientIds, setSentRecipientIds] = useState<Set<string>>(new Set());
   const [showCaptionEdit, setShowCaptionEdit] = useState(false);
+  const [trimQueue, setTrimQueue] = useState<
+    Array<{ file: File | Blob; filename?: string; replaceIndex?: number }>
+  >([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -90,6 +97,15 @@ export const ShareMediaModal: React.FC<ShareMediaModalProps> = ({
       setCaption(initialCaption);
     }
   }, [initialItems, initialCaption, initialPayload]);
+
+  // Immediately start speculative background upload for any attached videos while user picks recipients
+  useEffect(() => {
+    mediaItems.forEach((item) => {
+      if (item.preparedSource) {
+        startSpeculativeMediaUpload(item.preparedSource, currentUser.uid);
+      }
+    });
+  }, [mediaItems, currentUser.uid]);
 
   // Support mobile back navigation and desktop Escape key to cancel
   useEffect(() => {
@@ -183,6 +199,7 @@ export const ShareMediaModal: React.FC<ShareMediaModalProps> = ({
     setErrorMessage('');
 
     const newItems: SharedMediaItem[] = [];
+    const oversizedVideos: Array<{ file: File; filename?: string }> = [];
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -196,6 +213,8 @@ export const ShareMediaModal: React.FC<ShareMediaModalProps> = ({
             mimeType: file.type || 'image/jpeg',
             filename: file.name
           });
+        } else if (isSupportedVideoFile(file, file.name) && file.size > MAX_VIDEO_SIZE_BYTES) {
+          oversizedVideos.push({ file, filename: file.name });
         } else {
           const meta = await processVideoFile(file);
           newItems.push({
@@ -215,9 +234,55 @@ export const ShareMediaModal: React.FC<ShareMediaModalProps> = ({
       }
     }
 
-    setMediaItems(prev => [...prev, ...newItems]);
+    if (newItems.length > 0) {
+      setMediaItems(prev => [...prev, ...newItems]);
+    }
+    if (oversizedVideos.length > 0) {
+      setTrimQueue(prev => [...prev, ...oversizedVideos]);
+    }
     setIsProcessingFiles(false);
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleTrimComplete = async (trimmedFile: File) => {
+    const activeTrim = trimQueue[0];
+    setTrimQueue(prev => prev.slice(1));
+    setIsProcessingFiles(true);
+    setErrorMessage('');
+    try {
+      const meta = await processVideoFile(trimmedFile);
+      const nextItem: SharedMediaItem = {
+        type: 'video',
+        dataUrl: meta.dataUrl,
+        file: meta.file,
+        preparedSource: meta.preparedSource,
+        size: meta.size,
+        mimeType: meta.mimeType,
+        thumbnailUrl: meta.thumbnailUrl,
+        duration: meta.duration,
+        filename: trimmedFile.name
+      };
+      setMediaItems(prev => {
+        if (
+          activeTrim &&
+          typeof activeTrim.replaceIndex === 'number' &&
+          prev[activeTrim.replaceIndex]
+        ) {
+          const old = prev[activeTrim.replaceIndex];
+          if (old?.preparedSource) {
+            releasePreparedMediaSource(old.preparedSource);
+          }
+          const copy = [...prev];
+          copy[activeTrim.replaceIndex] = nextItem;
+          return copy;
+        }
+        return [...prev, nextItem];
+      });
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to process trimmed video clip.');
+    } finally {
+      setIsProcessingFiles(false);
+    }
   };
 
   const handleRemoveMedia = (index: number) => {
@@ -252,99 +317,59 @@ export const ShareMediaModal: React.FC<ShareMediaModalProps> = ({
     const affectedChatIds: string[] = [];
 
     try {
-      // Pre-upload media items ONCE (especially important for videos up to 55MB)
-      const uploadedItems: SharedMediaItem[] = [];
-      for (let idx = 0; idx < mediaItems.length; idx++) {
-        const item = mediaItems[idx];
-        const uploadedUrl = await uploadLargeMedia({
-          preparedSource: item.preparedSource,
-          blob: item.file,
-          dataUrl: item.dataUrl,
-          mimeType: item.mimeType,
-          filename: item.filename,
-          uploaderId: currentUser.uid,
-          onProgress: (pct) => {
-            setUploadProgress(Math.round(((idx * 100 + pct) / mediaItems.length)));
+      // Resolve all target chat IDs in parallel
+      const resolvedChatIds = await Promise.all(
+        targetRecipientIds.map(async (recipientId) => {
+          const isFriend = availableFriends.some(f => f.uid === recipientId);
+          if (isFriend) {
+            return await getOrCreateChat(currentUser.uid, recipientId);
           }
+          return recipientId;
+        })
+      );
+
+      affectedChatIds.push(...resolvedChatIds);
+
+      if (mediaItems.length > 0) {
+        enqueueMultiChatMediaShare({
+          targetChatIds: resolvedChatIds,
+          senderProfile: currentUser,
+          caption,
+          items: mediaItems.map((item) => ({
+            type: item.type,
+            dataUrl: item.dataUrl,
+            file: item.file,
+            preparedSource: item.preparedSource,
+            mimeType: item.mimeType,
+            thumbnailUrl: item.thumbnailUrl,
+            duration: item.duration,
+            filename: item.filename,
+            size: item.size
+          }))
         });
-        releasePreparedMediaSource(item.preparedSource);
-        item.dataUrl = uploadedUrl;
-        item.file = undefined;
-        item.preparedSource = undefined;
-        uploadedItems.push({
-          ...item,
-          dataUrl: uploadedUrl,
-          file: undefined,
-          preparedSource: undefined
-        });
-      }
-
-      for (const recipientId of targetRecipientIds) {
-        let targetChatId = recipientId;
-        const isFriend = availableFriends.some(f => f.uid === recipientId);
-        if (isFriend) {
-          targetChatId = await getOrCreateChat(currentUser.uid, recipientId);
-        }
-
-        affectedChatIds.push(targetChatId);
-
-        // 1. Send all media items to this chat
-        for (let m = 0; m < uploadedItems.length; m++) {
-          const item = uploadedItems[m];
-          const itemCaption = (m === 0 && caption.trim()) ? caption.trim() : '';
-
-          if (item.type === 'image') {
-            await sendMessage(
+      } else if (caption.trim()) {
+        await Promise.all(
+          resolvedChatIds.map((targetChatId) =>
+            sendMessage(
               targetChatId,
               currentUser.uid,
-              itemCaption,
-              'image',
-              item.dataUrl,
+              caption.trim(),
+              'text',
+              undefined,
               currentUser
-            );
-          } else if (item.type === 'video') {
-            await sendMessage(
-              targetChatId,
-              currentUser.uid,
-              itemCaption,
-              'video',
-              item.dataUrl,
-              currentUser,
-              {
-                mediaThumbnail: item.thumbnailUrl,
-                mediaDuration: item.duration,
-                mediaSize: item.size,
-                filename: item.filename,
-                fileType: item.mimeType
-              }
-            );
-          }
-        }
-
-        // 2. If no media attached but text caption was entered
-        if (uploadedItems.length === 0 && caption.trim()) {
-          await sendMessage(
-            targetChatId,
-            currentUser.uid,
-            caption.trim(),
-            'text',
-            undefined,
-            currentUser
-          );
-        }
-
-        setSentRecipientIds(prev => new Set([...prev, recipientId]));
+            )
+          )
+        );
       }
 
-      setTimeout(() => {
-        if (onSuccess) {
-          onSuccess(affectedChatIds);
-        } else {
-          onClose();
-        }
-      }, 350);
+      setSentRecipientIds(prev => new Set([...prev, ...targetRecipientIds]));
+      if (onSuccess) {
+        onSuccess(affectedChatIds);
+      } else {
+        onClose();
+      }
     } catch (err: any) {
-      console.error('Error sharing media:', err);
+      console.warn('Error sharing media:', err);
       setErrorMessage(err?.message || 'Failed to send media. Please check your connection and try again.');
     } finally {
       setIsSending(false);
@@ -427,6 +452,38 @@ export const ShareMediaModal: React.FC<ShareMediaModalProps> = ({
                   </div>
                 )}
                 
+                {/* Trim video button */}
+                {item.type === 'video' && (item.file || item.preparedSource?.chunks) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sourceBlob =
+                        item.file ||
+                        (item.preparedSource?.chunks
+                          ? new File(
+                              item.preparedSource.chunks as BlobPart[],
+                              item.filename || 'video.mp4',
+                              { type: item.mimeType || 'video/mp4' }
+                            )
+                          : null);
+                      if (sourceBlob) {
+                        setTrimQueue(prev => [
+                          ...prev,
+                          {
+                            file: sourceBlob,
+                            filename: item.filename || 'video.mp4',
+                            replaceIndex: idx
+                          }
+                        ]);
+                      }
+                    }}
+                    className="absolute bottom-1 left-1 p-1 bg-black/75 hover:bg-blue-600 text-white rounded-full transition-colors cursor-pointer"
+                    title="Trim video"
+                  >
+                    <Scissors className="w-3 h-3" />
+                  </button>
+                )}
+
                 {/* Remove button */}
                 <button
                   type="button"
@@ -752,6 +809,15 @@ export const ShareMediaModal: React.FC<ShareMediaModalProps> = ({
           </div>
         )}
       </div>
+
+      {trimQueue.length > 0 && (
+        <VideoTrimModal
+          file={trimQueue[0].file}
+          filename={trimQueue[0].filename}
+          onClose={() => setTrimQueue(prev => prev.slice(1))}
+          onTrimComplete={handleTrimComplete}
+        />
+      )}
     </div>
   );
 };

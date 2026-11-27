@@ -6,6 +6,7 @@ import {
   PreparedMediaSource,
   prepareFileForUpload,
   isChunkedMediaUrl,
+  isServerMediaUrl,
   resolveChunkedMediaToObjectUrl
 } from '../services/mediaStorageService';
 
@@ -85,7 +86,8 @@ export const requestCameraPermission = async (): Promise<{ granted: boolean; err
  * (with fallback timeout so large/exotic containers up to 55MB never hang or throw)
  */
 export const generateVideoThumbnail = (
-  videoFile: File | Blob
+  videoFile: File | Blob,
+  timeoutMs = 1600
 ): Promise<{ thumbnail: string; duration: number; width: number; height: number }> => {
   return new Promise((resolve) => {
     let settled = false;
@@ -130,7 +132,7 @@ export const generateVideoThumbnail = (
         width: video.videoWidth || 480,
         height: video.videoHeight || 270
       });
-    }, 6500);
+    }, timeoutMs);
 
     video.onloadedmetadata = () => {
       const validDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
@@ -226,15 +228,26 @@ export const processVideoFile = async (
   const resolvedMime = file.type || 'video/mp4';
   const filename = file.name || 'video.mp4';
 
-  // 1. Read file into 528 KB Uint8Array chunks FIRST while OS/Android content:// descriptor is fresh
-  const preparedSource = await prepareFileForUpload(file, filename, resolvedMime, onReadProgress);
+  // Run 528 KB chunk snapshotting and fast poster frame extraction IN PARALLEL (eliminates up to 6.5s sequential wait)
+  const [preparedSource, initialThumb] = await Promise.all([
+    prepareFileForUpload(file, filename, resolvedMime, onReadProgress),
+    generateVideoThumbnail(file, 1600)
+  ]);
 
-  // 2. Extract poster thumbnail & duration (non-blocking fallback if OS closed original stream after read)
-  let thumbInfo = await generateVideoThumbnail(file);
-  if (!thumbInfo.thumbnail && preparedSource.chunks && preparedSource.size <= 30 * 1024 * 1024) {
+  let thumbInfo = initialThumb;
+  if (!thumbInfo.thumbnail && preparedSource.chunks && preparedSource.chunks.length > 0) {
     try {
-      const tempBlob = new Blob(preparedSource.chunks as BlobPart[], { type: resolvedMime });
-      thumbInfo = await generateVideoThumbnail(tempBlob);
+      // Probe only the first ~3.1 MB (6 chunks) so 50-55 MB videos never allocate a large Blob in BlobRegistry
+      const headerBlob = new Blob(preparedSource.chunks.slice(0, 6) as BlobPart[], { type: resolvedMime });
+      const fallbackThumb = await generateVideoThumbnail(headerBlob, 1000);
+      if (fallbackThumb.thumbnail || fallbackThumb.duration > 0) {
+        thumbInfo = {
+          thumbnail: fallbackThumb.thumbnail || thumbInfo.thumbnail,
+          duration: fallbackThumb.duration || thumbInfo.duration,
+          width: fallbackThumb.width || thumbInfo.width,
+          height: fallbackThumb.height || thumbInfo.height
+        };
+      }
     } catch {
       // ignore fallback thumbnail failure
     }
@@ -281,6 +294,8 @@ export const downloadVideoDataUrl = async (
       if (!filename && resolved.filename) {
         finalFilename = resolved.filename;
       }
+    } else if (isServerMediaUrl(mediaUrl)) {
+      downloadHref = mediaUrl.includes('?') ? `${mediaUrl}&download=1` : `${mediaUrl}?download=1`;
     }
 
     const link = document.createElement('a');

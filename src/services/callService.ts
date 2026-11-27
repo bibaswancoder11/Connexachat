@@ -4,32 +4,39 @@ import {
   doc,
   setDoc,
   updateDoc,
-  getDoc,
   addDoc,
   onSnapshot,
   serverTimestamp,
   query,
-  where,
-  Timestamp
+  where
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { CallSession, CallType, CallStatus, UserProfile } from '../types';
 import { dispatchBackgroundPushNotification } from './notificationService';
-import { sendMessage } from './chatService';
+import {
+  ensureFirestoreWriteAllowed,
+  handleCaughtFirestoreWriteError,
+  isQuotaExceededError,
+  markFirestoreWriteQuotaExhausted
+} from '../utils/firestoreQuotaGuard';
+import {
+  relayAddIceCandidate,
+  relayCreateCall,
+  relayPatchCall,
+  relaySendMessage,
+  subscribeRelayCallSession,
+  subscribeRelayIceCandidates,
+  subscribeRelayIncomingCalls
+} from './relayClient';
 
-// Enterprise High-Availability STUN & TURN Relay Configuration
-// Supports direct P2P with seamless fallback to encrypted TURN relays over UDP/TCP/TLS 443
 export const RTC_ICE_CONFIG: RTCConfiguration = {
   iceServers: [
-    // Google Global Anycast STUN
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:stun3.l.google.com:19302' },
     { urls: 'stun:stun4.l.google.com:19302' },
-    // Cloudflare STUN
     { urls: 'stun:stun.cloudflare.com:3478' },
-    // OpenRelay High-Performance Multi-Port TURN Relays (Bypasses Carrier NAT & Strict Firewalls)
     {
       urls: [
         'stun:openrelay.metered.ca:80',
@@ -79,26 +86,48 @@ export const initiateCall = async ({
   callerProfile: UserProfile;
   recipientProfile: UserProfile;
 }): Promise<string> => {
-  const callsCol = collection(db, 'calls');
-  const callDocRef = doc(callsCol);
-  const callId = callDocRef.id;
-
-  const newCall: Omit<CallSession, 'id'> = {
+  const baseCallFields = {
     chatId,
     type,
     callerUid: callerProfile.uid,
     callerName: callerProfile.displayName || callerProfile.username,
-    callerAvatar: callerProfile.photoURL || `https://api.dicebear.com/7.x/bottts/svg?seed=${callerProfile.uid}`,
+    callerAvatar:
+      callerProfile.photoURL || `https://api.dicebear.com/7.x/bottts/svg?seed=${callerProfile.uid}`,
     recipientUid: recipientProfile.uid,
     recipientName: recipientProfile.displayName || recipientProfile.username,
-    recipientAvatar: recipientProfile.photoURL || `https://api.dicebear.com/7.x/bottts/svg?seed=${recipientProfile.uid}`,
-    status: 'ringing',
-    createdAt: serverTimestamp()
+    recipientAvatar:
+      recipientProfile.photoURL ||
+      `https://api.dicebear.com/7.x/bottts/svg?seed=${recipientProfile.uid}`,
+    status: 'ringing' as CallStatus
   };
 
-  await setDoc(callDocRef, newCall);
+  let callId = '';
+  if (await ensureFirestoreWriteAllowed({ silent: true })) {
+    const callsCol = collection(db, 'calls');
+    const callDocRef = doc(callsCol);
+    try {
+      await setDoc(callDocRef, {
+        ...baseCallFields,
+        createdAt: serverTimestamp()
+      });
+      callId = callDocRef.id;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreWriteQuotaExhausted();
+      } else {
+        handleCaughtFirestoreWriteError(err);
+      }
+    }
+  }
 
-  // Dispatch background push alert so recipient is alerted even if app is backgrounded
+  if (!callId) {
+    callId = await relayCreateCall({
+      ...baseCallFields,
+      id: `relay_call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now()
+    });
+  }
+
   dispatchBackgroundPushNotification({
     recipientUids: [recipientProfile.uid],
     title: type === 'video' ? '📹 Incoming Video Call' : '📞 Incoming Voice Call',
@@ -112,7 +141,7 @@ export const initiateCall = async ({
       callerName: callerProfile.displayName,
       callType: type
     }
-  }).catch(err => console.warn('Could not dispatch call push notification:', err));
+  }).catch((err) => console.warn('Could not dispatch call push notification:', err));
 
   return callId;
 };
@@ -122,13 +151,25 @@ export const setCallOffer = async (
   callId: string,
   offer: RTCSessionDescriptionInit
 ): Promise<void> => {
-  const callDocRef = doc(db, 'calls', callId);
-  await updateDoc(callDocRef, {
-    offer: {
-      type: offer.type,
-      sdp: offer.sdp
+  const offerPayload = {
+    type: offer.type as 'offer',
+    sdp: offer.sdp || ''
+  };
+  if (callId.startsWith('relay_call_') || !(await ensureFirestoreWriteAllowed({ silent: true }))) {
+    await relayPatchCall(callId, { offer: offerPayload });
+    return;
+  }
+
+  try {
+    await updateDoc(doc(db, 'calls', callId), { offer: offerPayload });
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExhausted();
+      await relayPatchCall(callId, { offer: offerPayload });
+    } else {
+      handleCaughtFirestoreWriteError(err);
     }
-  });
+  }
 };
 
 // 3. Set Call Answer SDP & Mark Connected
@@ -136,24 +177,56 @@ export const answerCallSession = async (
   callId: string,
   answer: RTCSessionDescriptionInit
 ): Promise<void> => {
-  const callDocRef = doc(db, 'calls', callId);
-  await updateDoc(callDocRef, {
-    status: 'connected',
-    answer: {
-      type: answer.type,
-      sdp: answer.sdp
-    },
-    connectedAt: serverTimestamp()
-  });
+  const answerPayload = {
+    type: answer.type as 'answer',
+    sdp: answer.sdp || ''
+  };
+  if (callId.startsWith('relay_call_') || !(await ensureFirestoreWriteAllowed({ silent: true }))) {
+    await relayPatchCall(callId, {
+      status: 'connected',
+      answer: answerPayload,
+      connectedAt: Date.now()
+    });
+    return;
+  }
+
+  try {
+    await updateDoc(doc(db, 'calls', callId), {
+      status: 'connected',
+      answer: answerPayload,
+      connectedAt: serverTimestamp()
+    });
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExhausted();
+      await relayPatchCall(callId, {
+        status: 'connected',
+        answer: answerPayload,
+        connectedAt: Date.now()
+      });
+    } else {
+      handleCaughtFirestoreWriteError(err);
+    }
+  }
 };
 
 // 4. Reject Call (By Recipient)
 export const rejectCallSession = async (callId: string): Promise<void> => {
-  const callDocRef = doc(db, 'calls', callId);
-  await updateDoc(callDocRef, {
-    status: 'rejected',
-    endedAt: serverTimestamp()
-  });
+  if (callId.startsWith('relay_call_') || !(await ensureFirestoreWriteAllowed({ silent: true }))) {
+    await relayPatchCall(callId, { status: 'rejected', endedAt: Date.now() });
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'calls', callId), {
+      status: 'rejected',
+      endedAt: serverTimestamp()
+    });
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExhausted();
+      await relayPatchCall(callId, { status: 'rejected', endedAt: Date.now() });
+    }
+  }
 };
 
 // 5. End Active Call (By Either Party)
@@ -161,21 +234,41 @@ export const endCallSession = async (
   callId: string,
   durationSeconds: number = 0
 ): Promise<void> => {
-  const callDocRef = doc(db, 'calls', callId);
-  await updateDoc(callDocRef, {
-    status: 'ended',
-    endedAt: serverTimestamp(),
-    durationSeconds
-  });
+  if (callId.startsWith('relay_call_') || !(await ensureFirestoreWriteAllowed({ silent: true }))) {
+    await relayPatchCall(callId, { status: 'ended', endedAt: Date.now(), durationSeconds });
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'calls', callId), {
+      status: 'ended',
+      endedAt: serverTimestamp(),
+      durationSeconds
+    });
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExhausted();
+      await relayPatchCall(callId, { status: 'ended', endedAt: Date.now(), durationSeconds });
+    }
+  }
 };
 
 // 6. Mark Call Missed
 export const markCallMissed = async (callId: string): Promise<void> => {
-  const callDocRef = doc(db, 'calls', callId);
-  await updateDoc(callDocRef, {
-    status: 'missed',
-    endedAt: serverTimestamp()
-  });
+  if (callId.startsWith('relay_call_') || !(await ensureFirestoreWriteAllowed({ silent: true }))) {
+    await relayPatchCall(callId, { status: 'missed', endedAt: Date.now() });
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'calls', callId), {
+      status: 'missed',
+      endedAt: serverTimestamp()
+    });
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExhausted();
+      await relayPatchCall(callId, { status: 'missed', endedAt: Date.now() });
+    }
+  }
 };
 
 // 7. Subscribe to a Single Call Session
@@ -183,16 +276,32 @@ export const subscribeToCallSession = (
   callId: string,
   onUpdate: (session: CallSession | null) => void
 ) => {
+  if (callId.startsWith('relay_call_')) {
+    return subscribeRelayCallSession(callId, onUpdate);
+  }
+
   const callDocRef = doc(db, 'calls', callId);
-  return onSnapshot(callDocRef, (docSnap) => {
-    if (docSnap.exists()) {
-      onUpdate({ id: docSnap.id, ...docSnap.data() } as CallSession);
-    } else {
-      onUpdate(null);
+  const unsubFs = onSnapshot(
+    callDocRef,
+    (docSnap) => {
+      if (docSnap.exists()) {
+        onUpdate({ id: docSnap.id, ...docSnap.data() } as CallSession);
+      } else {
+        onUpdate(null);
+      }
+    },
+    (err) => {
+      console.warn('Error listening to call session:', err);
     }
-  }, (err) => {
-    console.warn('Error listening to call session:', err);
+  );
+  const unsubRelay = subscribeRelayCallSession(callId, (s) => {
+    if (s) onUpdate(s);
   });
+
+  return () => {
+    unsubFs();
+    unsubRelay();
+  };
 };
 
 // 8. Subscribe to Incoming Calls (Ringing status for current user)
@@ -207,24 +316,50 @@ export const subscribeToIncomingCalls = (
     where('status', '==', 'ringing')
   );
 
-  return onSnapshot(q, (snapshot) => {
-    const now = Date.now();
-    snapshot.docChanges().forEach((change) => {
-      if (change.type === 'added' || change.type === 'modified') {
-        const data = change.doc.data();
-        // Disregard stale calls older than 75 seconds
-        let createdAtMillis = now;
-        if (data.createdAt) {
-          createdAtMillis = data.createdAt.toMillis ? data.createdAt.toMillis() : (data.createdAt.seconds ? data.createdAt.seconds * 1000 : data.createdAt);
+  const seenCallIds = new Set<string>();
+  const emitOnce = (session: CallSession) => {
+    const key = `${session.id}_${session.status}`;
+    if (seenCallIds.has(key)) return;
+    seenCallIds.add(key);
+    onIncomingCall(session);
+  };
+
+  const unsubFs = onSnapshot(
+    q,
+    (snapshot) => {
+      const now = Date.now();
+      snapshot.docChanges().forEach((change) => {
+        if (change.type === 'added' || change.type === 'modified') {
+          const data = change.doc.data();
+          let createdAtMillis = now;
+          if (data.createdAt) {
+            createdAtMillis = data.createdAt.toMillis
+              ? data.createdAt.toMillis()
+              : data.createdAt.seconds
+                ? data.createdAt.seconds * 1000
+                : data.createdAt;
+          }
+          if (now - createdAtMillis < 75000) {
+            emitOnce({ id: change.doc.id, ...data } as CallSession);
+          }
         }
-        if (now - createdAtMillis < 75000) {
-          onIncomingCall({ id: change.doc.id, ...data } as CallSession);
-        }
-      }
-    });
-  }, (err) => {
-    console.warn('Error listening for incoming calls:', err);
+      });
+    },
+    (err) => {
+      console.warn('Error listening for incoming calls:', err);
+    }
+  );
+
+  const unsubRelay = subscribeRelayIncomingCalls(currentUserUid, (session) => {
+    if (Date.now() - Number(session.createdAt || 0) < 75000) {
+      emitOnce(session);
+    }
   });
+
+  return () => {
+    unsubFs();
+    unsubRelay();
+  };
 };
 
 // 9. ICE Candidates Exchange
@@ -233,11 +368,21 @@ export const addIceCandidate = async (
   candidate: RTCIceCandidate,
   role: 'caller' | 'recipient'
 ): Promise<void> => {
+  const json = candidate.toJSON();
+  if (callId.startsWith('relay_call_') || !(await ensureFirestoreWriteAllowed({ silent: true }))) {
+    await relayAddIceCandidate(callId, role, json);
+    return;
+  }
   try {
     const candidateCol = collection(db, 'calls', callId, `${role}Candidates`);
-    await addDoc(candidateCol, candidate.toJSON());
+    await addDoc(candidateCol, json);
   } catch (err) {
-    console.warn(`Could not add ${role} ICE candidate:`, err);
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExhausted();
+      await relayAddIceCandidate(callId, role, json);
+    } else {
+      console.warn(`Could not add ${role} ICE candidate:`, err);
+    }
   }
 };
 
@@ -246,17 +391,31 @@ export const subscribeToIceCandidates = (
   remoteRole: 'caller' | 'recipient',
   onCandidate: (candidate: RTCIceCandidateInit) => void
 ) => {
+  if (callId.startsWith('relay_call_')) {
+    return subscribeRelayIceCandidates(callId, remoteRole, onCandidate);
+  }
+
   const candidateCol = collection(db, 'calls', callId, `${remoteRole}Candidates`);
-  return onSnapshot(candidateCol, (snapshot) => {
-    snapshot.docChanges().forEach((change) => {
-      if (change.type === 'added') {
-        const candidateData = change.doc.data() as RTCIceCandidateInit;
-        onCandidate(candidateData);
-      }
-    });
-  }, (err) => {
-    console.warn(`Error listening to ${remoteRole} candidates:`, err);
-  });
+  const unsubFs = onSnapshot(
+    candidateCol,
+    (snapshot) => {
+      snapshot.docChanges().forEach((change) => {
+        if (change.type === 'added') {
+          const candidateData = change.doc.data() as RTCIceCandidateInit;
+          onCandidate(candidateData);
+        }
+      });
+    },
+    (err) => {
+      console.warn(`Error listening to ${remoteRole} candidates:`, err);
+    }
+  );
+  const unsubRelay = subscribeRelayIceCandidates(callId, remoteRole, onCandidate);
+
+  return () => {
+    unsubFs();
+    unsubRelay();
+  };
 };
 
 // 10. Record Call in Chat Log (WhatsApp Style System Message)
@@ -266,54 +425,76 @@ export const logCallInChat = async (
   status: CallStatus,
   durationSeconds: number = 0
 ): Promise<void> => {
-  try {
-    const isVideo = call.type === 'video';
-    const icon = isVideo ? '📹' : '📞';
-    const typeLabel = isVideo ? 'Video call' : 'Voice call';
+  const isVideo = call.type === 'video';
+  const icon = isVideo ? '📹' : '📞';
+  const typeLabel = isVideo ? 'Video call' : 'Voice call';
 
-    let text = '';
-    if (status === 'ended') {
-      if (durationSeconds > 0) {
-        const mins = Math.floor(durationSeconds / 60);
-        const secs = durationSeconds % 60;
-        const durFormatted = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-        text = `${icon} ${typeLabel} • ${durFormatted}`;
-      } else {
-        text = `${icon} ${typeLabel} ended`;
-      }
-    } else if (status === 'rejected') {
-      text = `${icon} Declined ${typeLabel.toLowerCase()}`;
-    } else if (status === 'missed') {
-      text = `${icon} Missed ${typeLabel.toLowerCase()}`;
+  let text = '';
+  if (status === 'ended') {
+    if (durationSeconds > 0) {
+      const mins = Math.floor(durationSeconds / 60);
+      const secs = durationSeconds % 60;
+      const durFormatted = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+      text = `${icon} ${typeLabel} • ${durFormatted}`;
+    } else {
+      text = `${icon} ${typeLabel} ended`;
     }
+  } else if (status === 'rejected') {
+    text = `${icon} Declined ${typeLabel.toLowerCase()}`;
+  } else if (status === 'missed') {
+    text = `${icon} Missed ${typeLabel.toLowerCase()}`;
+  }
 
-    if (!text) return;
+  if (!text) return;
 
-    const messagesRef = collection(db, 'chats', chatId, 'messages');
-    await addDoc(messagesRef, {
-      chatId,
-      senderId: call.callerUid,
-      senderName: call.callerName,
-      text,
-      type: 'system',
-      isCallLog: true,
-      callId: call.id,
-      callType: call.type,
-      callStatus: status,
-      callDuration: durationSeconds,
-      timestamp: serverTimestamp(),
-      readBy: [call.callerUid, call.recipientUid],
-      deletedFor: []
+  const baseCallLogMsg = {
+    chatId,
+    senderId: call.callerUid,
+    senderName: call.callerName,
+    text,
+    type: 'system',
+    isCallLog: true,
+    callId: call.id,
+    callType: call.type,
+    callStatus: status,
+    callDuration: durationSeconds,
+    readBy: [call.callerUid, call.recipientUid],
+    deletedFor: []
+  };
+
+  if (await ensureFirestoreWriteAllowed({ silent: true })) {
+    try {
+      const messagesRef = collection(db, 'chats', chatId, 'messages');
+      await addDoc(messagesRef, {
+        ...baseCallLogMsg,
+        timestamp: serverTimestamp()
+      });
+
+      const chatRef = doc(db, 'chats', chatId);
+      await updateDoc(chatRef, {
+        lastMessage: text,
+        lastMessageSenderId: call.callerUid,
+        lastMessageTime: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+      return;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreWriteQuotaExhausted();
+      } else {
+        console.warn('Could not log call event to chat room:', err);
+        return;
+      }
+    }
+  }
+
+  try {
+    await relaySendMessage(chatId, {
+      ...baseCallLogMsg,
+      previewText: text,
+      participants: [call.callerUid, call.recipientUid]
     });
-
-    const chatRef = doc(db, 'chats', chatId);
-    await updateDoc(chatRef, {
-      lastMessage: text,
-      lastMessageSenderId: call.callerUid,
-      lastMessageTime: serverTimestamp(),
-      updatedAt: serverTimestamp()
-    });
-  } catch (err) {
-    console.warn('Could not log call event to chat room:', err);
+  } catch {
+    // non-fatal
   }
 };

@@ -13,11 +13,15 @@ import { ChatRoom, FriendRequest, UserProfile } from './types';
 import { subscribeToUserChats, getOrCreateChat } from './services/chatService';
 import { subscribeToIncomingRequests, subscribeToOutgoingRequests, subscribeToFriends, checkIsFriend, sendFriendRequest } from './services/friendService';
 import { requestNotificationPermission, sendWebNotification, playNotificationChime, initServiceWorker, onNotificationAction } from './services/notificationService';
-import { MessageSquare, UserPlus, PlusCircle } from 'lucide-react';
+import { MessageSquare, UserPlus, PlusCircle, AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { ConnexaLogo } from './components/ConnexaLogo';
 import { UniversalShareModal, UniversalSharePayload } from './components/UniversalShareModal';
 import { initShareTargetListener, subscribeToUniversalShareIntents } from './utils/apkIntentHandler';
 import { releasePreparedMediaSource } from './services/mediaStorageService';
+import {
+  subscribeFirestoreQuotaStatus,
+  checkFirestoreQuotaStatus
+} from './utils/firestoreQuotaGuard';
 import { IncomingCallBanner } from './components/IncomingCallBanner';
 import { CallModal } from './components/CallModal';
 import { CallSession, CallType } from './types';
@@ -44,6 +48,9 @@ const ConnexaApp: React.FC = () => {
   const [showCreateGroupModal, setShowCreateGroupModal] = useState(false);
   const [universalSharePayload, setUniversalSharePayload] = useState<UniversalSharePayload | null>(null);
   const [toastNotification, setToastNotification] = useState<ToastNotificationData | null>(null);
+  const [isQuotaExhausted, setIsQuotaExhausted] = useState(false);
+  const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
+  const [isCheckingQuota, setIsCheckingQuota] = useState(false);
 
   // Calling States (HD Voice & Video Calls)
   const [incomingCall, setIncomingCall] = useState<CallSession | null>(null);
@@ -119,8 +126,16 @@ const ConnexaApp: React.FC = () => {
       }
     });
 
+    const unsubQuota = subscribeFirestoreQuotaStatus((exhausted) => {
+      setIsQuotaExhausted(exhausted);
+      if (!exhausted) {
+        setQuotaBannerDismissed(false);
+      }
+    });
+
     return () => {
       unsubUniversal();
+      unsubQuota();
     };
   }, []);
 
@@ -461,7 +476,7 @@ const ConnexaApp: React.FC = () => {
       setActiveChatId(chatId);
       setActiveTab('chats');
     } catch (err: any) {
-      console.error('Failed to open chat with user:', err);
+      console.warn('Failed to open chat with user:', err);
       setToastNotification({
         id: `chat_err_${Date.now()}`,
         type: 'system',
@@ -584,6 +599,45 @@ const ConnexaApp: React.FC = () => {
           onNavigateTab={setActiveTab}
           unreadRequestsCount={incomingRequests.length}
         />
+
+        {/* Daily Free-Tier Database Write Quota Banner */}
+        {isQuotaExhausted && !quotaBannerDismissed && (
+          <div className="bg-amber-50 dark:bg-amber-950/70 border-b border-amber-200 dark:border-amber-800/70 px-3 sm:px-5 py-2 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="font-medium leading-snug">
+                Daily free-tier Firestore write quota reached — Real-time Server Relay is active so messaging, calls &amp; 55MB media sharing continue seamlessly until Firestore quota resets tomorrow.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={isCheckingQuota}
+                onClick={async () => {
+                  setIsCheckingQuota(true);
+                  try {
+                    await checkFirestoreQuotaStatus(true);
+                  } finally {
+                    setIsCheckingQuota(false);
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-200/70 hover:bg-amber-200 dark:bg-amber-900/70 dark:hover:bg-amber-900 text-amber-950 dark:text-amber-100 font-semibold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-60"
+                title="Re-check database write quota"
+              >
+                <RefreshCw className={`w-3 h-3 ${isCheckingQuota ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Re-check</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuotaBannerDismissed(true)}
+                className="p-1 rounded-lg hover:bg-amber-200/60 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 transition-colors cursor-pointer"
+                title="Dismiss notice"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Main Workspace Layout */}
         <div className="flex-1 flex overflow-hidden">

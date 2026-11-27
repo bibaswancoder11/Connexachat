@@ -95,6 +95,7 @@ export interface ChatMessage {
   callType?: CallType;
   callStatus?: CallStatus;
   callDuration?: number;
+  clientUploadId?: string;
 }
 
 export interface LocalBlockedUser {
