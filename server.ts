@@ -3,6 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import { Readable } from 'stream';
+import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import webpush from 'web-push';
@@ -21,6 +22,7 @@ app.use(
       if (
         req.path?.startsWith('/api/shared-temp/') ||
         req.path?.startsWith('/api/media') ||
+        req.path?.startsWith('/api/video') ||
         req.path?.startsWith('/api/relay')
       ) {
         return false;
@@ -53,14 +55,14 @@ function isSafeMediaId(id: string): boolean {
 
 function setMediaCorsHeaders(res: express.Response) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, PUT, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, PUT, POST, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
     'Content-Type, Authorization, X-Media-Filename, X-Media-Mime, X-Media-Size, X-Uploader-Id, Range'
   );
   res.setHeader(
     'Access-Control-Expose-Headers',
-    'Content-Length, Content-Range, Accept-Ranges, Content-Disposition'
+    'Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-Trim-Method, X-Trim-Filename'
   );
 }
 
@@ -70,6 +72,7 @@ app.options(
     '/api/firestore-status',
     '/api/media/:mediaId',
     '/api/media/:mediaId/*',
+    '/api/video/*',
     '/api/relay',
     '/api/relay/*'
   ],
@@ -369,6 +372,580 @@ app.get('/api/media/:mediaId', async (req, res) => {
   } catch {
     return res.status(500).json({ error: 'Failed to stream media file.' });
   }
+});
+
+// ============================================================================
+// Negotiated Video Trimmer Fallback API (Server FFmpeg/FFprobe for non-browser codecs: HEVC/MKV/AVI/MOV/AC3)
+// ============================================================================
+const MAX_TRIM_SOURCE_BYTES = 350 * 1024 * 1024; // 350 MB source upload cap
+const TRIM_SESSIONS_DIR = (() => {
+  const dir = path.join(os.tmpdir(), 'connexa_trim_sessions');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    // ignore
+  }
+  return dir;
+})();
+
+interface TrimSessionEntry {
+  sessionId: string;
+  filePath: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  duration: number;
+  width: number;
+  height: number;
+  videoCodec: string;
+  audioCodec: string;
+  hasAudio: boolean;
+  bitrate: number;
+  expiresAt: number;
+}
+const trimSessions = new Map<string, TrimSessionEntry>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, entry] of trimSessions.entries()) {
+    if (entry.expiresAt <= now) {
+      trimSessions.delete(id);
+      fs.promises.unlink(entry.filePath).catch(() => {});
+    }
+  }
+}, 60000).unref();
+
+let cachedFfmpegCapable: boolean | null = null;
+async function checkFfmpegAvailable(): Promise<boolean> {
+  if (cachedFfmpegCapable !== null) return cachedFfmpegCapable;
+  const runCheck = (bin: string) =>
+    new Promise<boolean>((resolve) => {
+      const proc = spawn(bin, ['-version']);
+      proc.on('error', () => resolve(false));
+      proc.on('close', (code) => resolve(code === 0));
+    });
+  const [hasFfmpeg, hasFfprobe] = await Promise.all([runCheck('ffmpeg'), runCheck('ffprobe')]);
+  cachedFfmpegCapable = hasFfmpeg && hasFfprobe;
+  return cachedFfmpegCapable;
+}
+
+function runCommandCapture(bin: string, args: string[], timeoutMs = 15000): Promise<{ code: number; stdout: Buffer; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(bin, args);
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+      reject(new Error(`${bin} timed out`));
+    }, timeoutMs);
+
+    proc.stdout.on('data', (c: Buffer) => outChunks.push(c));
+    proc.stderr.on('data', (c: Buffer) => errChunks.push(c));
+    proc.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        code: code ?? 1,
+        stdout: Buffer.concat(outChunks),
+        stderr: Buffer.concat(errChunks).toString('utf8')
+      });
+    });
+  });
+}
+
+async function extractFfmpegFrameDataUrl(filePath: string, seekSec: number): Promise<string> {
+  try {
+    const { code, stdout } = await runCommandCapture(
+      'ffmpeg',
+      [
+        '-ss',
+        String(Math.max(0, seekSec)),
+        '-i',
+        filePath,
+        '-vframes',
+        '1',
+        '-vf',
+        'scale=160:-2',
+        '-q:v',
+        '6',
+        '-f',
+        'image2',
+        'pipe:1'
+      ],
+      6000
+    );
+    if (code === 0 && stdout.length > 0) {
+      return `data:image/jpeg;base64,${stdout.toString('base64')}`;
+    }
+  } catch {
+    // non-fatal thumbnail fallback
+  }
+  return '';
+}
+
+app.get('/api/video/capabilities', async (_req, res) => {
+  setMediaCorsHeaders(res);
+  const available = await checkFfmpegAvailable();
+  res.json({
+    available,
+    ffmpeg: available,
+    ffprobe: available,
+    maxSourceBytes: MAX_TRIM_SOURCE_BYTES,
+    maxOutputBytes: MAX_SHARED_BYTES
+  });
+});
+
+app.put('/api/video/session/:sessionId', async (req, res) => {
+  setMediaCorsHeaders(res);
+  const { sessionId } = req.params;
+  if (!isSafeMediaId(sessionId)) {
+    return res.status(400).json({ error: 'Invalid sessionId' });
+  }
+
+  const available = await checkFfmpegAvailable();
+  if (!available) {
+    return res.status(503).json({ error: 'Server FFmpeg transcoding is unavailable.' });
+  }
+
+  const declaredSize = Number(req.headers['x-media-size'] || req.headers['content-length'] || 0);
+  if (declaredSize > MAX_TRIM_SOURCE_BYTES) {
+    return res.status(413).json({ error: 'Source video exceeds 350MB server trim limit.' });
+  }
+
+  const rawFilename = decodeURIComponent(String(req.headers['x-media-filename'] || 'video.mp4')).slice(0, 240);
+  const mimeType = String(req.headers['x-media-mime'] || req.headers['content-type'] || 'video/mp4')
+    .split(';')[0]
+    .trim()
+    .slice(0, 120);
+
+  const srcPath = path.join(TRIM_SESSIONS_DIR, `${sessionId}.src`);
+  const writeStream = fs.createWriteStream(srcPath);
+  let bytesWritten = 0;
+  let aborted = false;
+
+  const cleanupSrc = () => {
+    if (!aborted) {
+      aborted = true;
+      writeStream.destroy();
+      fs.promises.unlink(srcPath).catch(() => {});
+    }
+  };
+
+  req.on('aborted', cleanupSrc);
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      req.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        bytesWritten += chunk.length;
+        if (bytesWritten > MAX_TRIM_SOURCE_BYTES) {
+          cleanupSrc();
+          reject(Object.assign(new Error('Source video exceeds 350MB server trim limit.'), { statusCode: 413 }));
+          return;
+        }
+        if (!writeStream.write(chunk)) {
+          req.pause();
+          writeStream.once('drain', () => req.resume());
+        }
+      });
+      req.on('end', () => {
+        if (aborted) return;
+        writeStream.end(() => resolve());
+      });
+      req.on('error', (err) => {
+        cleanupSrc();
+        reject(err);
+      });
+      writeStream.on('error', (err) => {
+        cleanupSrc();
+        reject(err);
+      });
+    });
+
+    if (bytesWritten <= 0) {
+      cleanupSrc();
+      return res.status(400).json({ error: 'Empty video file uploaded.' });
+    }
+
+    const probe = await runCommandCapture(
+      'ffprobe',
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', srcPath],
+      12000
+    );
+    if (probe.code !== 0) {
+      cleanupSrc();
+      return res.status(422).json({ error: 'Could not read video container metadata.' });
+    }
+
+    const parsed = JSON.parse(probe.stdout.toString('utf8') || '{}');
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const videoStream = streams.find((s: any) => s.codec_type === 'video');
+    const audioStream = streams.find((s: any) => s.codec_type === 'audio');
+
+    if (!videoStream) {
+      cleanupSrc();
+      return res.status(422).json({ error: 'No video stream found in this file.' });
+    }
+
+    const duration = Math.max(
+      1,
+      Number(parsed.format?.duration || videoStream.duration || 0) || 1
+    );
+    const width = Number(videoStream.width || 1280) || 1280;
+    const height = Number(videoStream.height || 720) || 720;
+    const videoCodec = String(videoStream.codec_name || '').toLowerCase();
+    const audioCodec = String(audioStream?.codec_name || '').toLowerCase();
+    const hasAudio = Boolean(audioStream);
+    const bitrate = Number(parsed.format?.bit_rate || videoStream.bit_rate || 0) || 0;
+
+    // Generate 8 timeline frames in parallel pairs
+    const thumbTimes = Array.from({ length: 8 }, (_, idx) =>
+      Math.min(Math.max(0.05, duration * (idx / 7)), Math.max(0.05, duration - 0.1))
+    );
+    const thumbnails = await Promise.all(
+      thumbTimes.map((t) => extractFfmpegFrameDataUrl(srcPath, t))
+    );
+
+    trimSessions.set(sessionId, {
+      sessionId,
+      filePath: srcPath,
+      filename: rawFilename,
+      mimeType,
+      size: bytesWritten,
+      duration,
+      width,
+      height,
+      videoCodec,
+      audioCodec,
+      hasAudio,
+      bitrate,
+      expiresAt: Date.now() + 20 * 60 * 1000
+    });
+
+    return res.json({
+      ok: true,
+      sessionId,
+      duration,
+      width,
+      height,
+      videoCodec,
+      audioCodec,
+      hasAudio,
+      bitrate,
+      thumbnails
+    });
+  } catch (err: any) {
+    cleanupSrc();
+    return res.status(err?.statusCode || 500).json({ error: err?.message || 'Failed to inspect video session.' });
+  }
+});
+
+app.get('/api/video/session/:sessionId/frame', async (req, res) => {
+  setMediaCorsHeaders(res);
+  const { sessionId } = req.params;
+  if (!isSafeMediaId(sessionId)) return res.status(400).end();
+  const entry = trimSessions.get(sessionId);
+  if (!entry || !fs.existsSync(entry.filePath)) return res.status(404).end();
+  entry.expiresAt = Date.now() + 20 * 60 * 1000;
+
+  const seekSec = Math.max(0, Math.min(entry.duration, Number(req.query.t || 0) || 0));
+  try {
+    const { code, stdout } = await runCommandCapture(
+      'ffmpeg',
+      [
+        '-ss',
+        String(seekSec),
+        '-i',
+        entry.filePath,
+        '-vframes',
+        '1',
+        '-vf',
+        "scale='min(720,iw)':-2",
+        '-q:v',
+        '4',
+        '-f',
+        'image2',
+        'pipe:1'
+      ],
+      6000
+    );
+    if (code !== 0 || stdout.length === 0) return res.status(500).end();
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.send(stdout);
+  } catch {
+    return res.status(500).end();
+  }
+});
+
+app.get('/api/video/session/:sessionId/preview', (req, res) => {
+  setMediaCorsHeaders(res);
+  const { sessionId } = req.params;
+  if (!isSafeMediaId(sessionId)) return res.status(400).end();
+  const entry = trimSessions.get(sessionId);
+  if (!entry || !fs.existsSync(entry.filePath)) return res.status(404).end();
+  entry.expiresAt = Date.now() + 20 * 60 * 1000;
+
+  const startSec = Math.max(0, Math.min(entry.duration, Number(req.query.start || 0) || 0));
+  const clipDur = Math.max(1, Math.min(entry.duration - startSec, Number(req.query.duration || 30) || 30));
+
+  res.setHeader('Content-Type', 'video/mp4');
+  res.setHeader('Cache-Control', 'no-store');
+
+  const args = [
+    '-ss',
+    String(startSec),
+    '-i',
+    entry.filePath,
+    '-t',
+    String(clipDur),
+    '-vf',
+    "scale='min(640,iw)':-2",
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-crf',
+    '29',
+    '-pix_fmt',
+    'yuv420p',
+    ...(entry.hasAudio ? ['-c:a', 'aac', '-b:a', '64k', '-ac', '2'] : ['-an']),
+    '-movflags',
+    'frag_keyframe+empty_moov+default_base_moof',
+    '-f',
+    'mp4',
+    'pipe:1'
+  ];
+
+  const proc = spawn('ffmpeg', args);
+  req.on('close', () => {
+    try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+  });
+  proc.on('error', () => {
+    if (!res.headersSent) res.status(500).end();
+    else res.end();
+  });
+  proc.stdout.pipe(res);
+});
+
+app.post('/api/video/session/:sessionId/trim', async (req, res) => {
+  setMediaCorsHeaders(res);
+  const { sessionId } = req.params;
+  if (!isSafeMediaId(sessionId)) {
+    return res.status(400).json({ error: 'Invalid sessionId' });
+  }
+  const entry = trimSessions.get(sessionId);
+  if (!entry || !fs.existsSync(entry.filePath)) {
+    return res.status(404).json({ error: 'Trim session expired or not found.' });
+  }
+  entry.expiresAt = Date.now() + 20 * 60 * 1000;
+
+  const startSec = Math.max(0, Math.min(entry.duration - 0.5, Number(req.body?.startSec || 0) || 0));
+  const endSec = Math.min(entry.duration, Math.max(startSec + 0.5, Number(req.body?.endSec || entry.duration) || entry.duration));
+  const clipDur = endSec - startSec;
+
+  const safeTargetBytes = 48 * 1024 * 1024;
+  const audioBps = clipDur > 300 ? 64_000 : 96_000;
+  const maxTotalBps = Math.floor((safeTargetBytes * 8) / clipDur);
+  const minVideoBps = 260_000;
+  if (maxTotalBps - audioBps < minVideoBps) {
+    return res.status(422).json({ error: 'Selected duration is too long to fit under 55MB.' });
+  }
+
+  const maxLongEdge = clipDur > 240 ? 720 : clipDur > 90 ? 960 : 1280;
+  const longEdge = Math.max(entry.width, entry.height);
+  const scaleRatio = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
+  const outW = Math.max(2, Math.floor((entry.width * scaleRatio) / 2) * 2);
+  const outH = Math.max(2, Math.floor((entry.height * scaleRatio) / 2) * 2);
+
+  const naturalCapBps = outW * outH >= 1280 * 720 ? 4_000_000 : 2_200_000;
+  const targetVideoBps = Math.max(minVideoBps, Math.min(naturalCapBps, maxTotalBps - audioBps));
+
+  const outMp4Path = path.join(TRIM_SESSIONS_DIR, `${sessionId}_${Date.now()}.mp4`);
+  const outWebmPath = path.join(TRIM_SESSIONS_DIR, `${sessionId}_${Date.now()}.webm`);
+  let chosenOutPath = '';
+  let chosenMime = 'video/mp4';
+  let chosenMethod = 'ffmpeg-h264';
+
+  const baseName = (entry.filename || 'video')
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .slice(0, 48) || 'video';
+
+  try {
+    // Sub-method 1: Fast lossless remux if browser-safe H264 + AAC/MP3 and estimated copy fits under 48 MB
+    const copyCompatible =
+      entry.videoCodec === 'h264' &&
+      (!entry.hasAudio || entry.audioCodec === 'aac' || entry.audioCodec === 'mp3') &&
+      entry.bitrate > 0 &&
+      (entry.bitrate * clipDur) / 8 <= safeTargetBytes;
+
+    if (copyCompatible) {
+      const copyRes = await runCommandCapture(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          String(startSec),
+          '-i',
+          entry.filePath,
+          '-t',
+          String(clipDur),
+          '-c',
+          'copy',
+          '-avoid_negative_ts',
+          'make_zero',
+          '-movflags',
+          '+faststart',
+          outMp4Path
+        ],
+        120000
+      );
+      if (copyRes.code === 0 && fs.existsSync(outMp4Path)) {
+        const stat = await fs.promises.stat(outMp4Path);
+        if (stat.size > 0 && stat.size <= MAX_SHARED_BYTES) {
+          chosenOutPath = outMp4Path;
+          chosenMethod = 'ffmpeg-copy';
+        }
+      }
+    }
+
+    // Sub-method 2: Universal Adaptive H.264 + AAC transcoding
+    const runH264Pass = async (vbps: number) => {
+      const args = [
+        '-y',
+        '-ss',
+        String(startSec),
+        '-i',
+        entry.filePath,
+        '-t',
+        String(clipDur),
+        '-vf',
+        `scale=${outW}:${outH}`,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-b:v',
+        String(vbps),
+        '-maxrate',
+        String(Math.round(vbps * 1.15)),
+        '-bufsize',
+        String(vbps * 2),
+        '-pix_fmt',
+        'yuv420p',
+        ...(entry.hasAudio ? ['-c:a', 'aac', '-b:a', String(audioBps), '-ac', '2'] : ['-an']),
+        '-movflags',
+        '+faststart',
+        outMp4Path
+      ];
+      return runCommandCapture('ffmpeg', args, 240000);
+    };
+
+    if (!chosenOutPath) {
+      const pass1 = await runH264Pass(targetVideoBps);
+      if (pass1.code === 0 && fs.existsSync(outMp4Path)) {
+        let stat = await fs.promises.stat(outMp4Path);
+        if (stat.size > MAX_SHARED_BYTES) {
+          await runH264Pass(Math.max(minVideoBps, Math.round(targetVideoBps * 0.72)));
+          if (fs.existsSync(outMp4Path)) {
+            stat = await fs.promises.stat(outMp4Path);
+          }
+        }
+        if (stat.size > 0 && stat.size <= MAX_SHARED_BYTES) {
+          chosenOutPath = outMp4Path;
+          chosenMethod = 'ffmpeg-h264';
+        }
+      }
+    }
+
+    // Sub-method 3: VP8 + Opus WebM fallback
+    if (!chosenOutPath) {
+      const webmRes = await runCommandCapture(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          String(startSec),
+          '-i',
+          entry.filePath,
+          '-t',
+          String(clipDur),
+          '-vf',
+          `scale=${outW}:${outH}`,
+          '-c:v',
+          'libvpx',
+          '-b:v',
+          String(targetVideoBps),
+          ...(entry.hasAudio ? ['-c:a', 'libopus', '-b:a', String(audioBps)] : ['-an']),
+          outWebmPath
+        ],
+        240000
+      );
+      if (webmRes.code === 0 && fs.existsSync(outWebmPath)) {
+        const stat = await fs.promises.stat(outWebmPath);
+        if (stat.size > 0 && stat.size <= MAX_SHARED_BYTES) {
+          chosenOutPath = outWebmPath;
+          chosenMime = 'video/webm';
+          chosenMethod = 'ffmpeg-vp8';
+        }
+      }
+    }
+
+    if (!chosenOutPath) {
+      return res.status(422).json({ error: 'Unable to transcode this video clip under 55MB.' });
+    }
+
+    const finalStat = await fs.promises.stat(chosenOutPath);
+    const outExt = chosenMime === 'video/webm' ? 'webm' : 'mp4';
+    const outFilename = `${baseName}_trimmed.${outExt}`;
+
+    res.setHeader('Content-Type', chosenMime);
+    res.setHeader('Content-Length', String(finalStat.size));
+    res.setHeader('X-Trim-Method', chosenMethod);
+    res.setHeader('X-Trim-Filename', outFilename);
+
+    const stream = fs.createReadStream(chosenOutPath);
+    const cleanupOut = () => {
+      fs.promises.unlink(outMp4Path).catch(() => {});
+      fs.promises.unlink(outWebmPath).catch(() => {});
+    };
+    res.on('finish', cleanupOut);
+    res.on('close', cleanupOut);
+    stream.on('error', () => {
+      cleanupOut();
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    return stream.pipe(res);
+  } catch (err: any) {
+    fs.promises.unlink(outMp4Path).catch(() => {});
+    fs.promises.unlink(outWebmPath).catch(() => {});
+    return res.status(500).json({ error: err?.message || 'FFmpeg video trim failed.' });
+  }
+});
+
+app.delete('/api/video/session/:sessionId', (req, res) => {
+  setMediaCorsHeaders(res);
+  const { sessionId } = req.params;
+  if (!isSafeMediaId(sessionId)) return res.status(400).end();
+  const entry = trimSessions.get(sessionId);
+  if (entry) {
+    trimSessions.delete(sessionId);
+    fs.promises.unlink(entry.filePath).catch(() => {});
+  }
+  return res.json({ ok: true });
 });
 
 interface TempSharedFile {

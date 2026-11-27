@@ -1,12 +1,36 @@
 import { MAX_VIDEO_SIZE_BYTES, MAX_VIDEO_SIZE_MB } from '../services/mediaStorageService';
+import { resolveExpressApiBaseUrl } from './firestoreQuotaGuard';
 
 export const MIN_TRIM_DURATION_SEC = 1;
 export const SAFE_TRIM_TARGET_BYTES = 48 * 1024 * 1024; // 48 MB target keeps VBR spikes strictly under 55 MB
+
+export type TrimMethodMode = 'auto' | 'browser' | 'server-ffmpeg';
 
 export interface VideoProbeResult {
   duration: number;
   width: number;
   height: number;
+}
+
+export interface ServerTrimCapabilities {
+  available: boolean;
+  ffmpeg: boolean;
+  ffprobe: boolean;
+  maxSourceBytes: number;
+  maxOutputBytes: number;
+}
+
+export interface ServerTrimSession {
+  sessionId: string;
+  apiBase: string;
+  duration: number;
+  width: number;
+  height: number;
+  videoCodec: string;
+  audioCodec: string;
+  hasAudio: boolean;
+  bitrate: number;
+  thumbnails: string[];
 }
 
 export interface TrimEncodingProfile {
@@ -26,7 +50,7 @@ export function formatTrimTimestamp(seconds: number, includeTenths = false): str
   const wholeSecs = Math.floor(safe % 60);
   const tenths = Math.floor((safe - Math.floor(safe)) * 10);
 
-  const mm = hours > 0 ? String(mins).padStart(2, '0') : String(mins).padStart(2, '0');
+  const mm = String(mins).padStart(2, '0');
   const ss = String(wholeSecs).padStart(2, '0');
   const base = hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
   return includeTenths ? `${base}.${tenths}` : base;
@@ -57,7 +81,6 @@ export function computeTrimEncodingProfile(
   const w = Math.max(160, sourceWidth || 1280);
   const h = Math.max(160, sourceHeight || 720);
 
-  // Target max long-edge scales gently for longer clips so visual compression stays clean
   const maxLongEdge = safeClipDur > 240 ? 720 : safeClipDur > 90 ? 960 : 1280;
   const longEdge = Math.max(w, h);
   const scale = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
@@ -66,12 +89,11 @@ export function computeTrimEncodingProfile(
   const outputHeight = makeEvenDimension(h * scale);
 
   const audioBitsPerSecond = safeClipDur > 300 ? 64_000 : 96_000;
-  const minVideoBps = 280_000;
+  const minVideoBps = 260_000;
 
-  // Natural ceiling based on output pixel area (no needless bloat on tiny clips)
   const pixels = outputWidth * outputHeight;
   const naturalMaxVideoBps =
-    pixels >= 1280 * 720 ? 4_200_000 : pixels >= 854 * 480 ? 2_400_000 : 1_400_000;
+    pixels >= 1280 * 720 ? 4_000_000 : pixels >= 854 * 480 ? 2_200_000 : 1_400_000;
 
   let cappedNaturalBps = naturalMaxVideoBps;
   if (originalFileSizeBytes > 0 && totalDurationSec > 0.5) {
@@ -89,7 +111,6 @@ export function computeTrimEncodingProfile(
     ? minVideoBps
     : Math.max(minVideoBps, Math.min(cappedNaturalBps, maxAllowedVideoBps));
 
-  // Include ~5% muxing overhead in UI size estimate
   const estimatedBytes = Math.round(((videoBitsPerSecond + audioBitsPerSecond) * safeClipDur) / 8 * 1.05);
   const maxSafeDurationSec = Math.max(
     MIN_TRIM_DURATION_SEC,
@@ -110,7 +131,7 @@ export function computeTrimEncodingProfile(
 /**
  * Probe video duration and natural dimensions via streaming ObjectURL without reading the whole file into memory.
  */
-export function probeVideoMetadata(file: File | Blob, timeoutMs = 10000): Promise<VideoProbeResult> {
+export function probeVideoMetadata(file: File | Blob, timeoutMs = 8000): Promise<VideoProbeResult> {
   return new Promise((resolve, reject) => {
     let settled = false;
     let url = '';
@@ -155,14 +176,14 @@ export function probeVideoMetadata(file: File | Blob, timeoutMs = 10000): Promis
     };
 
     const timer = setTimeout(() => {
-      if (Number.isFinite(video.duration) && video.duration > 0) {
+      if (Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0) {
         finish({
           duration: video.duration,
           width: video.videoWidth || 1280,
           height: video.videoHeight || 720
         });
       } else {
-        fail('Timed out loading video metadata. This video format may not be playable on your device.');
+        fail('Browser could not decode this video format directly.');
       }
     }, timeoutMs);
 
@@ -174,15 +195,20 @@ export function probeVideoMetadata(file: File | Blob, timeoutMs = 10000): Promis
     }
 
     video.onloadedmetadata = () => {
-      const w = video.videoWidth || 1280;
-      const h = video.videoHeight || 720;
+      const w = video.videoWidth || 0;
+      const h = video.videoHeight || 0;
+
+      // Reject audio-only / black undecodable video streams where videoWidth === 0
+      if (w === 0 || h === 0) {
+        fail('Video track codec cannot be decoded in this browser.');
+        return;
+      }
 
       if (Number.isFinite(video.duration) && video.duration > 0) {
         finish({ duration: video.duration, width: w, height: h });
         return;
       }
 
-      // Some WebM containers report Infinity duration until seeking near the end
       if (video.duration === Infinity) {
         video.onseeked = () => {
           const d = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
@@ -203,7 +229,7 @@ export function probeVideoMetadata(file: File | Blob, timeoutMs = 10000): Promis
     };
 
     video.onerror = () => {
-      fail('This video codec cannot be decoded in the browser for trimming.');
+      fail('This video codec cannot be decoded directly by the browser.');
     };
 
     video.src = url;
@@ -317,7 +343,7 @@ export async function extractTimelineThumbnails(
       });
     }
   } catch {
-    // Non-fatal; timeline still works cleanly without thumbnails
+    // Non-fatal
   } finally {
     cleanup();
   }
@@ -325,18 +351,26 @@ export async function extractTimelineThumbnails(
   return frames;
 }
 
-function selectSupportedRecorderMimeType(): string {
+function selectSupportedRecorderMimeType(videoOnly = false): string {
   if (typeof MediaRecorder === 'undefined') return '';
-  const candidates = [
-    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-    'video/mp4;codecs=avc1,mp4a',
-    'video/mp4',
-    'video/webm;codecs=vp9,opus',
-    'video/webm;codecs=vp8,opus',
-    'video/webm;codecs=vp9',
-    'video/webm;codecs=vp8',
-    'video/webm'
-  ];
+  const candidates = videoOnly
+    ? [
+        'video/mp4;codecs=avc1.42E01E',
+        'video/mp4',
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm'
+      ]
+    : [
+        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+        'video/mp4;codecs=avc1,mp4a',
+        'video/mp4',
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm'
+      ];
   for (const mime of candidates) {
     try {
       if (MediaRecorder.isTypeSupported(mime)) {
@@ -372,11 +406,12 @@ export interface TrimVideoOptions {
   signal?: AbortSignal;
 }
 
-/**
- * Trim a video segment [startSec, endSec] client-side via streaming ObjectURL + Canvas + AudioContext + MediaRecorder,
- * preserving audio and guaranteeing output <= 55 MB.
- */
-export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
+type BrowserCaptureStrategy = 'canvas-audiocontext' | 'video-capture-stream' | 'canvas-video-only';
+
+async function runBrowserTrimStrategy(
+  options: TrimVideoOptions,
+  strategy: BrowserCaptureStrategy
+): Promise<File> {
   const {
     file,
     filename,
@@ -388,10 +423,6 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
     onProgress,
     signal
   } = options;
-
-  if (typeof MediaRecorder === 'undefined') {
-    throw new Error('Video trimming is not supported on this browser.');
-  }
 
   const safeStart = Math.max(0, Math.min(startSec, Math.max(0, totalDuration - MIN_TRIM_DURATION_SEC)));
   const safeEnd = Math.min(totalDuration, Math.max(safeStart + MIN_TRIM_DURATION_SEC, endSec));
@@ -408,13 +439,16 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
     );
   }
 
-  const preferredMime = selectSupportedRecorderMimeType();
+  const videoOnly = strategy === 'canvas-video-only';
+  const preferredMime = selectSupportedRecorderMimeType(videoOnly);
+
   let objectUrl = '';
   const video = document.createElement('video');
   video.preload = 'auto';
   video.playsInline = true;
-  // Do NOT set video.muted = true here: Chromium silences MediaElementAudioSourceNode when muted.
-  // Instead, route AudioContext ONLY to MediaStreamDestination (not speakers) so export stays silent!
+  if (videoOnly) {
+    video.muted = true;
+  }
   video.style.position = 'fixed';
   video.style.left = '-99999px';
   video.style.top = '-99999px';
@@ -434,11 +468,7 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
   const cleanup = () => {
     if (rafId) cancelAnimationFrame(rafId);
     if (vfcId && typeof (video as any).cancelVideoFrameCallback === 'function') {
-      try {
-        (video as any).cancelVideoFrameCallback(vfcId);
-      } catch {
-        // ignore
-      }
+      try { (video as any).cancelVideoFrameCallback(vfcId); } catch { /* ignore */ }
     }
     if (safetyTimeout) {
       clearTimeout(safetyTimeout);
@@ -448,40 +478,22 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
       video.pause();
       video.removeAttribute('src');
       video.load();
-    } catch {
-      // ignore
-    }
+    } catch { /* ignore */ }
     if (video.parentNode) {
-      try {
-        video.parentNode.removeChild(video);
-      } catch {
-        // ignore
-      }
+      try { video.parentNode.removeChild(video); } catch { /* ignore */ }
     }
     if (canvasStream) {
-      canvasStream.getTracks().forEach((t) => {
-        try { t.stop(); } catch { /* ignore */ }
-      });
+      canvasStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* ignore */ } });
     }
     if (combinedStream) {
-      combinedStream.getTracks().forEach((t) => {
-        try { t.stop(); } catch { /* ignore */ }
-      });
+      combinedStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* ignore */ } });
     }
     if (audioCtx) {
-      try {
-        audioCtx.close().catch(() => {});
-      } catch {
-        // ignore
-      }
+      try { audioCtx.close().catch(() => {}); } catch { /* ignore */ }
       audioCtx = null;
     }
     if (objectUrl) {
-      try {
-        URL.revokeObjectURL(objectUrl);
-      } catch {
-        // ignore
-      }
+      try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
       objectUrl = '';
     }
   };
@@ -512,12 +524,11 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
       video.onerror = () => {
         clearTimeout(loadTimer);
         signal?.removeEventListener('abort', onAbort);
-        reject(new Error('This video could not be decoded for trimming.'));
+        reject(new Error('This video could not be decoded in the browser.'));
       };
       video.src = objectUrl;
     });
 
-    // Seek accurately to trim start position before capturing
     await new Promise<void>((resolve) => {
       let resolved = false;
       const done = () => {
@@ -536,47 +547,78 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
       throw new DOMException('Trimming cancelled', 'AbortError');
     }
 
-    const canvas = document.createElement('canvas');
-    canvas.width = profile.outputWidth;
-    canvas.height = profile.outputHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Could not initialize video canvas renderer.');
-    }
+    let ctx: CanvasRenderingContext2D | null = null;
+    let drawCurrentFrame = () => {};
 
-    // Draw initial frame so recording starts cleanly
-    ctx.drawImage(video, 0, 0, profile.outputWidth, profile.outputHeight);
-
-    canvasStream = canvas.captureStream(30);
-    const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
-
-    // Attach original audio without playing out loud through speakers
-    try {
-      const AudioContextCtor = window.AudioContext || (window as any).webkitAudioContext;
-      if (AudioContextCtor) {
-        audioCtx = new AudioContextCtor();
-        if (audioCtx.state === 'suspended') {
-          await audioCtx.resume().catch(() => {});
+    if (strategy === 'video-capture-stream') {
+      const captureFn =
+        (video as any).captureStream?.bind(video) ||
+        (video as any).mozCaptureStream?.bind(video);
+      if (!captureFn) {
+        throw new Error('video.captureStream() is unsupported on this browser.');
+      }
+      // Avoid playing audio through speakers via AudioContext sink when possible
+      try {
+        const AudioContextCtor = window.AudioContext || (window as any).webkitAudioContext;
+        if (AudioContextCtor) {
+          audioCtx = new AudioContextCtor();
+          const source = audioCtx.createMediaElementSource(video);
+          const dest = audioCtx.createMediaStreamDestination();
+          source.connect(dest);
         }
-        const source = audioCtx.createMediaElementSource(video);
-        const dest = audioCtx.createMediaStreamDestination();
-        source.connect(dest);
-        const audioTracks = dest.stream.getAudioTracks();
-        if (audioTracks.length > 0) {
-          tracks.push(audioTracks[0]);
+      } catch {
+        video.muted = true;
+      }
+      const rawStream: MediaStream = captureFn(30);
+      if (!rawStream || rawStream.getVideoTracks().length === 0) {
+        throw new Error('Captured video stream has no video track.');
+      }
+      combinedStream = rawStream;
+    } else {
+      const canvas = document.createElement('canvas');
+      canvas.width = profile.outputWidth;
+      canvas.height = profile.outputHeight;
+      ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Could not initialize video canvas renderer.');
+      }
+      drawCurrentFrame = () => {
+        try {
+          ctx?.drawImage(video, 0, 0, profile.outputWidth, profile.outputHeight);
+        } catch { /* ignore */ }
+      };
+      drawCurrentFrame();
+
+      canvasStream = canvas.captureStream(30);
+      const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+
+      if (strategy === 'canvas-audiocontext') {
+        try {
+          const AudioContextCtor = window.AudioContext || (window as any).webkitAudioContext;
+          if (AudioContextCtor) {
+            audioCtx = new AudioContextCtor();
+            if (audioCtx.state === 'suspended') {
+              await audioCtx.resume().catch(() => {});
+            }
+            const source = audioCtx.createMediaElementSource(video);
+            const dest = audioCtx.createMediaStreamDestination();
+            source.connect(dest);
+            const audioTracks = dest.stream.getAudioTracks();
+            if (audioTracks.length > 0) {
+              tracks.push(audioTracks[0]);
+            }
+          }
+        } catch {
+          video.muted = true;
         }
       }
-    } catch (audioErr) {
-      console.warn('Video trim continuing without AudioContext routing:', audioErr);
-      // Fallback: mute element if AudioContext wasn't attached so speakers don't blare
-      video.muted = true;
-    }
 
-    combinedStream = new MediaStream(tracks);
+      combinedStream = new MediaStream(tracks);
+    }
 
     const recorderOptions: MediaRecorderOptions = {
       videoBitsPerSecond: profile.videoBitsPerSecond,
-      audioBitsPerSecond: profile.audioBitsPerSecond
+      ...(videoOnly ? {} : { audioBitsPerSecond: profile.audioBitsPerSecond })
     };
     if (preferredMime) {
       recorderOptions.mimeType = preferredMime;
@@ -585,7 +627,6 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
     try {
       recorder = new MediaRecorder(combinedStream, recorderOptions);
     } catch {
-      // Retry without explicit codec/bitrate hints if browser rejects custom options
       recorder = new MediaRecorder(combinedStream);
     }
 
@@ -599,14 +640,9 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
       }
 
       let stopped = false;
-
       const handleAbort = () => {
         if (!stopped && recorder && recorder.state !== 'inactive') {
-          try {
-            recorder.stop();
-          } catch {
-            // ignore
-          }
+          try { recorder.stop(); } catch { /* ignore */ }
         }
         reject(new DOMException('Trimming cancelled', 'AbortError'));
       };
@@ -632,7 +668,7 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
         }
         const blob = new Blob(recordedChunks, { type: actualMime });
         if (blob.size === 0) {
-          reject(new Error('Trimmed video produced an empty file. Please try another clip range.'));
+          reject(new Error('Trimmed clip produced an empty stream.'));
           return;
         }
         resolve(blob);
@@ -643,17 +679,11 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
       if (!recorder || recorder.state === 'inactive') return;
       try {
         video.pause();
-        ctx.drawImage(video, 0, 0, profile.outputWidth, profile.outputHeight);
-      } catch {
-        // ignore
-      }
+        drawCurrentFrame();
+      } catch { /* ignore */ }
       setTimeout(() => {
         if (recorder && recorder.state !== 'inactive') {
-          try {
-            recorder.stop();
-          } catch {
-            // ignore
-          }
+          try { recorder.stop(); } catch { /* ignore */ }
         }
       }, 60);
     };
@@ -661,16 +691,8 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
     recorder.start(250);
     onProgress?.(5, `Trimming 0% (00:00 / ${formatTrimTimestamp(clipDuration)})...`);
 
-    const drawCurrentFrame = () => {
-      try {
-        ctx.drawImage(video, 0, 0, profile.outputWidth, profile.outputHeight);
-      } catch {
-        // ignore transient frame error
-      }
-    };
-
     const hasVfc = typeof (video as any).requestVideoFrameCallback === 'function';
-    if (hasVfc) {
+    if (hasVfc && ctx) {
       const pumpVfc = () => {
         if (signal?.aborted || !recorder || recorder.state === 'inactive') return;
         drawCurrentFrame();
@@ -683,23 +705,19 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
 
     const updateProgressLoop = () => {
       if (signal?.aborted || !recorder || recorder.state === 'inactive') return;
-
-      if (!hasVfc) {
+      if (!hasVfc && ctx) {
         drawCurrentFrame();
       }
-
       const elapsed = Math.max(0, Math.min(clipDuration, video.currentTime - safeStart));
       const pct = Math.min(98, Math.max(5, Math.round(5 + (elapsed / clipDuration) * 93)));
       onProgress?.(
         pct,
         `Trimming ${pct}% (${formatTrimTimestamp(elapsed)} / ${formatTrimTimestamp(clipDuration)})...`
       );
-
       if (video.currentTime >= safeEnd - 0.03 || video.ended) {
         stopRecordingAtEnd();
         return;
       }
-
       rafId = requestAnimationFrame(updateProgressLoop);
     };
 
@@ -711,7 +729,6 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
     try {
       await video.play();
     } catch {
-      // Fallback: some mobile WebViews block unmuted autoplay even when routed to AudioContext
       video.muted = true;
       await video.play();
     }
@@ -719,10 +736,9 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
     rafId = requestAnimationFrame(updateProgressLoop);
 
     const outputBlob = await recordingDonePromise;
-
     if (outputBlob.size > MAX_VIDEO_SIZE_BYTES) {
       throw new Error(
-        `Trimmed clip was ${formatVideoSizeMb(outputBlob.size)}, which slightly exceeds ${MAX_VIDEO_SIZE_MB}MB. Please shorten the selection by a few seconds.`
+        `Trimmed clip was ${formatVideoSizeMb(outputBlob.size)}, which slightly exceeds ${MAX_VIDEO_SIZE_MB}MB. Please shorten the selection.`
       );
     }
 
@@ -731,5 +747,213 @@ export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
     return new File([outputBlob], outName, { type: outputBlob.type || actualMime });
   } finally {
     cleanup();
+  }
+}
+
+/**
+ * Negotiated browser-side trimming across multiple capture strategies:
+ * 1) Canvas + AudioContext silent A/V capture (even scaling + crisp audio)
+ * 2) Direct video.captureStream() fallback
+ * 3) Canvas video-only fallback (when source audio codec blocks WebAudio)
+ */
+export async function trimVideoFile(options: TrimVideoOptions): Promise<File> {
+  if (typeof MediaRecorder === 'undefined') {
+    throw new Error('MediaRecorder is unavailable on this browser.');
+  }
+
+  const strategies: BrowserCaptureStrategy[] = [
+    'canvas-audiocontext',
+    'video-capture-stream',
+    'canvas-video-only'
+  ];
+
+  let lastErr: Error | null = null;
+  for (const strategy of strategies) {
+    if (options.signal?.aborted) {
+      throw new DOMException('Trimming cancelled', 'AbortError');
+    }
+    try {
+      return await runBrowserTrimStrategy(options, strategy);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw err;
+      }
+      lastErr = err instanceof Error ? err : new Error(String(err || 'Trim failed'));
+      // Don't retry if selection duration itself exceeded the 55MB cap
+      if (lastErr.message.includes('too long to fit') || lastErr.message.includes('exceeds')) {
+        throw lastErr;
+      }
+      console.warn(`Browser trim strategy "${strategy}" fell back:`, lastErr.message);
+    }
+  }
+
+  throw lastErr || new Error('Browser video trimming failed across all client strategies.');
+}
+
+// ============================================================================
+// Server-Assisted Negotiated FFmpeg Trimmer (HEVC / MKV / AVI / MOV / AC3 / Fallback)
+// ============================================================================
+
+export async function checkServerTrimCapabilities(): Promise<ServerTrimCapabilities | null> {
+  try {
+    const apiBase = await resolveExpressApiBaseUrl();
+    if (apiBase === null) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const resp = await fetch(`${apiBase}/api/video/capabilities`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function createServerTrimSession(
+  file: File | Blob,
+  filename?: string,
+  onUploadProgress?: (pct: number, statusLabel?: string) => void,
+  signal?: AbortSignal
+): Promise<ServerTrimSession> {
+  const apiBase = await resolveExpressApiBaseUrl();
+  if (apiBase === null) {
+    throw new Error('Server transcoding endpoint is unavailable in this environment.');
+  }
+
+  const sessionId = `trim_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+  const uploadUrl = `${apiBase}/api/video/session/${sessionId}`;
+
+  return await new Promise<ServerTrimSession>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    xhr.setRequestHeader('X-Media-Filename', encodeURIComponent(filename || (file instanceof File ? file.name : 'video.mp4')));
+    xhr.setRequestHeader('X-Media-Mime', file.type || 'video/mp4');
+    xhr.setRequestHeader('X-Media-Size', String(file.size || 0));
+
+    const onAbort = () => {
+      try { xhr.abort(); } catch { /* ignore */ }
+      reject(new DOMException('Cancelled', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const pct = Math.min(92, Math.max(1, Math.round((ev.loaded / ev.total) * 92)));
+        onUploadProgress?.(pct, `Uploading for universal trim (${pct}%)...`);
+      }
+    };
+
+    xhr.upload.onload = () => {
+      onUploadProgress?.(95, 'Analyzing codecs & timeline frames (FFmpeg)...');
+    };
+
+    xhr.onload = () => {
+      signal?.removeEventListener('abort', onAbort);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const data = JSON.parse(xhr.responseText || '{}');
+          resolve({
+            sessionId,
+            apiBase,
+            duration: Number(data.duration || 1),
+            width: Number(data.width || 1280),
+            height: Number(data.height || 720),
+            videoCodec: String(data.videoCodec || ''),
+            audioCodec: String(data.audioCodec || ''),
+            hasAudio: Boolean(data.hasAudio),
+            bitrate: Number(data.bitrate || 0),
+            thumbnails: Array.isArray(data.thumbnails) ? data.thumbnails : []
+          });
+        } catch {
+          reject(new Error('Invalid server video inspection response.'));
+        }
+      } else {
+        let msg = `Server video inspection failed (${xhr.status})`;
+        try {
+          const errJson = JSON.parse(xhr.responseText || '{}');
+          if (errJson.error) msg = errJson.error;
+        } catch { /* ignore */ }
+        reject(new Error(msg));
+      }
+    };
+
+    xhr.onerror = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('Network error uploading video to server trimmer.'));
+    };
+
+    xhr.send(file);
+  });
+}
+
+export function getServerTrimFrameUrl(session: ServerTrimSession, seekSec: number): string {
+  return `${session.apiBase}/api/video/session/${session.sessionId}/frame?t=${encodeURIComponent(
+    seekSec.toFixed(2)
+  )}`;
+}
+
+export function getServerTrimPreviewUrl(
+  session: ServerTrimSession,
+  startSec: number,
+  durationSec: number
+): string {
+  return `${session.apiBase}/api/video/session/${session.sessionId}/preview?start=${encodeURIComponent(
+    startSec.toFixed(2)
+  )}&duration=${encodeURIComponent(Math.max(1, durationSec).toFixed(2))}`;
+}
+
+export async function trimVideoViaServerSession(
+  session: ServerTrimSession,
+  startSec: number,
+  endSec: number,
+  fallbackFilename?: string,
+  onProgress?: (percent: number, statusLabel?: string) => void,
+  signal?: AbortSignal
+): Promise<File> {
+  onProgress?.(15, 'Transcoding & trimming clip with FFmpeg...');
+  const resp = await fetch(`${session.apiBase}/api/video/session/${session.sessionId}/trim`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ startSec, endSec }),
+    signal
+  });
+
+  if (!resp.ok) {
+    let msg = `FFmpeg trim failed (${resp.status})`;
+    try {
+      const errJson = await resp.json();
+      if (errJson.error) msg = errJson.error;
+    } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+
+  onProgress?.(75, 'Downloading trimmed MP4 clip...');
+  const blob = await resp.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error('Server trim returned an empty video.');
+  }
+  if (blob.size > MAX_VIDEO_SIZE_BYTES) {
+    throw new Error(
+      `Trimmed clip was ${formatVideoSizeMb(blob.size)}, exceeding ${MAX_VIDEO_SIZE_MB}MB. Please shorten the selection.`
+    );
+  }
+
+  onProgress?.(100, 'Finalizing trimmed clip...');
+  const serverFilename = resp.headers.get('X-Trim-Filename');
+  const mime = blob.type || resp.headers.get('Content-Type') || 'video/mp4';
+  const outName = serverFilename || buildTrimmedFilename(fallbackFilename, mime);
+  return new File([blob], outName, { type: mime });
+}
+
+export async function deleteServerTrimSession(session: ServerTrimSession | null): Promise<void> {
+  if (!session) return;
+  try {
+    await fetch(`${session.apiBase}/api/video/session/${session.sessionId}`, {
+      method: 'DELETE',
+      keepalive: true
+    });
+  } catch {
+    // ignore cleanup failures
   }
 }
